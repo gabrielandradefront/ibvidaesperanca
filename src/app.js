@@ -85,13 +85,18 @@ const ui = {
   // Filtros
   cellSearch: '',
   cellSector: 'Todos',
+  cellSort: 'az', // 'az' | 'za' | 'mais-membros' | 'menos-membros'
+  cellPopoverOpen: false,
   supervisorSector: 'Azul',
   supervisorOnlyAlerts: false,
   leaderCellId: appState.cells[0]?.id || '',
-  membershipFilter: 'pendente',
+  membershipFilter: 'todas', // 'todas' | 'aprovada' | 'pendente' | 'recusada'
+  membershipSector: 'Todos',
+  membershipReason: 'todas',
   membershipListOpen: false,
   membershipSearch: '',
-  membershipSort: 'recentes', // 'az' | 'recentes'
+  membershipSort: 'recentes', // 'az' | 'za' | 'recentes' | 'antigos'
+  membershipPopoverOpen: false,
   financeFilter: 'todos',
   financeSubTab: 'caixa', // 'caixa' | 'simulador'
   lastFinanceConfirmation: '',
@@ -225,9 +230,9 @@ function canDownloadMetrics() {
   );
 }
 
-function renderDownloadMetricsButton(scopeOverride = '', label = 'Baixar métricas') {
+function renderDownloadMetricsButton(scopeOverride = '', label = 'Baixar métricas (CSV)') {
   if (!canDownloadMetrics()) return '';
-  return `<button type="button" class="btn btn-outline btn-sm" data-action="download-metrics-csv" data-scope="${escapeHtml(scopeOverride)}">
+  return `<button type="button" class="btn-csv-discreet" data-action="download-metrics-csv" data-scope="${escapeHtml(scopeOverride)}">
     ${icon('download', 14)}
     <span>${escapeHtml(label)}</span>
   </button>`;
@@ -700,123 +705,72 @@ function renderAlertsBlock(alerts) {
     .join('');
 }
 
+function cellSectorClass(sector) {
+  const key = String(sector || '').toLowerCase();
+  if (key === 'azul') return 'cell-sector-azul';
+  if (key === 'verde') return 'cell-sector-verde';
+  if (key === 'vermelho') return 'cell-sector-vermelho';
+  return '';
+}
+
+function cellSectorDotClass(sector) {
+  const key = String(sector || '').toLowerCase();
+  if (key === 'azul') return 'cell-sector-dot-azul';
+  if (key === 'verde') return 'cell-sector-dot-verde';
+  if (key === 'vermelho') return 'cell-sector-dot-vermelho';
+  return '';
+}
+
 function renderCellCard(cell, options = {}) {
   const {
     showAlerts = false,
-    showActions = true,
     showWhatsApp = true,
     showManage = false,
-    editorialImage = null,
   } = options;
   const summary = getCellSummary(cell);
-  const borderClass = showAlerts
-    ? summary.hasDrop && summary.hasMultiplication
-      ? 'has-alert-both'
-      : summary.hasDrop
-        ? 'has-alert-drop'
-        : summary.hasMultiplication
-          ? 'has-alert-mult'
-          : ''
+  const sectorStripe = cellSectorClass(cell.sector);
+  const dotClass = cellSectorDotClass(cell.sector);
+
+  const alertIndicator = showAlerts
+    ? summary.hasDrop
+      ? `<span class="cell-alert-dot" title="Queda de presença">${icon('trendingDown', 12)} Queda</span>`
+      : summary.hasMultiplication
+        ? `<span class="cell-alert-dot is-mult" title="Pronta para multiplicação">${icon('trendingUp', 12)} Mult.</span>`
+        : ''
     : '';
 
-  const waMessage = `Olá ${cell.leaderName}, encontrei a ${cell.name} (${cell.neighborhood}) no IBVE Sistema e gostaria de informações sobre o próximo encontro.`;
-  const waUrl = buildWhatsAppUrl(cell.leaderPhone, waMessage);
-
-  const isConfirmingDelete = ui.confirmDelete?.type === 'cell' && ui.confirmDelete?.id === cell.id;
-
-  const innerContent = `
-      <div class="cell-head">
-        <div>
+  return `
+    <article
+      class="cell-card cell-card-compact ${sectorStripe}"
+      role="button"
+      tabindex="0"
+      data-action="open-cell-detail"
+      data-id="${escapeHtml(cell.id)}"
+      data-show-whatsapp="${showWhatsApp ? '1' : '0'}"
+      data-show-manage="${showManage ? '1' : '0'}"
+      data-show-alerts="${showAlerts ? '1' : '0'}"
+      aria-label="Ver detalhes da ${escapeHtml(cell.name)}"
+    >
+      <div class="cell-compact-top">
+        <div style="min-width:0;">
           <h3 class="cell-name">${escapeHtml(cell.name)}</h3>
-          <div class="meta-inline">
+          <div class="cell-compact-meta">
+            <span class="cell-sector-dot ${dotClass}" aria-hidden="true"></span>
             <span>${escapeHtml(cell.neighborhood)}</span>
             <span aria-hidden="true">·</span>
             <span>${escapeHtml(cell.schedule)}</span>
           </div>
         </div>
-        ${sectorBadge(cell.sector)}
-      </div>
-
-      <div class="stack-sm" style="font-size:13px; color:var(--text-secondary);">
-        <div>Líder: <strong style="color:var(--text-primary); font-weight:600;">${escapeHtml(cell.leaderName)}</strong></div>
-        <div>Endereço: ${escapeHtml(cell.address)}</div>
-      </div>
-
-      ${showAlerts ? renderAlertsBlock(summary.alerts) : ''}
-
-      <div class="cell-metrics">
-        <div>
-          <div class="cell-metric-label">Membros fixos</div>
-          <div class="cell-metric-val">${escapeHtml(cell.fixedMembers)}</div>
-        </div>
-        <div>
-          <div class="cell-metric-label">Anterior</div>
-          <div class="cell-metric-val">${summary.previousPresent !== null ? escapeHtml(summary.previousPresent) : '—'}</div>
-        </div>
-        <div>
-          <div class="cell-metric-label">Última presença</div>
-          <div class="cell-metric-val">${summary.latestPresent !== null ? escapeHtml(summary.latestPresent) : '—'}</div>
+        <div class="cell-compact-right">
+          ${alertIndicator}
+          <span class="cell-count-chip" title="Membros fixos">
+            ${icon('users', 12)}
+            <span>${escapeHtml(cell.fixedMembers)}</span>
+          </span>
         </div>
       </div>
-
-      ${
-        showActions
-          ? `
-        <div class="cell-actions">
-          ${
-            showWhatsApp
-              ? `<a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-green btn-sm">
-                  ${icon('message', 15)}
-                  <span>WhatsApp do líder</span>
-                </a>`
-              : ''
-          }
-          ${
-            showManage && canManageLeadership()
-              ? `<button type="button" class="btn btn-outline btn-sm" data-action="open-edit-cell" data-id="${escapeHtml(cell.id)}">
-                  ${icon('edit', 14)}
-                  <span>Editar / Líder</span>
-                </button>
-                <button type="button" class="btn btn-danger btn-sm" data-action="ask-delete" data-type="cell" data-id="${escapeHtml(cell.id)}">
-                  ${icon('trash', 14)}
-                  <span>Excluir</span>
-                </button>`
-              : ''
-          }
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        isConfirmingDelete
-          ? `
-        <div class="inline-confirm">
-          <span>Excluir esta célula e seu histórico?</span>
-          <div class="row-wrap">
-            <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
-            <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
-          </div>
-        </div>
-      `
-          : ''
-      }
+    </article>
   `;
-
-  if (editorialImage) {
-    return `
-      <article class="cell-card cell-card-editorial editorial-enter ${borderClass}">
-        <div class="media-frame cell-card-editorial-media">
-          ${renderMediaImg(editorialImage, `Encontro da ${cell.name} em ${cell.neighborhood}`)}
-        </div>
-        <div class="cell-card-editorial-body">
-          ${innerContent}
-        </div>
-      </article>
-    `;
-  }
-
-  return `<article class="cell-card ${borderClass}">${innerContent}</article>`;
 }
 
 function renderPixCard() {
@@ -918,6 +872,24 @@ function renderActivitiesView(canManage = false) {
       <h1 class="page-title">Atividades</h1>
     </div>
 
+    <section class="visit-info-card" aria-label="Horário de culto e endereço">
+      <div class="visit-info-main">
+        <span class="visit-info-time">${icon('clock', 15)} Culto: ${escapeHtml(appState.church.serviceSchedule || 'Domingo às 18h30')}</span>
+        <span class="visit-info-address">${icon('mapPin', 14)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}</span>
+      </div>
+      <a
+        href="${escapeHtml(appState.church.instagramUrl || 'https://www.instagram.com/ibvidaeesperanca/')}"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="footer-ig-link"
+        style="font-size:12px;"
+        aria-label="Instagram oficial IB Vida e Esperança"
+      >
+        ${icon('instagram', 15)}
+        <span>@ibvidaeesperanca</span>
+      </a>
+    </section>
+
     ${
       canManage
         ? `
@@ -1016,45 +988,99 @@ function renderActivitiesView(canManage = false) {
   `;
 }
 
+function resolveMembershipSector(req) {
+  if (req?.sector && SECTORS.includes(req.sector)) return req.sector;
+  const hay = `${req?.cellInterest || ''} ${req?.notes || ''}`.toLowerCase();
+  for (const cell of appState.cells) {
+    if (cell.name && hay.includes(String(cell.name).toLowerCase())) {
+      return cell.sector;
+    }
+  }
+  if (hay.includes('azul')) return 'Azul';
+  if (hay.includes('verde')) return 'Verde';
+  if (hay.includes('vermelho')) return 'Vermelho';
+  return '';
+}
+
 function renderMembershipQueue(canDecide = true) {
+  const lockedSector = getLockedSector();
+  const baseSource = lockedSector
+    ? appState.membershipRequests.filter((r) => resolveMembershipSector(r) === lockedSector)
+    : appState.membershipRequests;
+
   const counts = {
-    todas: appState.membershipRequests.length,
-    pendente: appState.membershipRequests.filter((r) => r.status === 'pendente').length,
-    aprovada: appState.membershipRequests.filter((r) => r.status === 'aprovada').length,
-    recusada: appState.membershipRequests.filter((r) => r.status === 'recusada').length,
+    todas: baseSource.length,
+    pendente: baseSource.filter((r) => r.status === 'pendente').length,
+    aprovada: baseSource.filter((r) => r.status === 'aprovada').length,
+    recusada: baseSource.filter((r) => r.status === 'recusada').length,
   };
 
+  const effectiveSector = lockedSector || ui.membershipSector;
   const query = String(ui.membershipSearch || '').trim().toLowerCase();
-  const baseFiltered =
-    ui.membershipFilter === 'todas'
-      ? appState.membershipRequests
-      : appState.membershipRequests.filter((r) => r.status === ui.membershipFilter);
 
-  const searched = query
-    ? baseFiltered.filter((r) => {
-        const hay = [
-          r.fullName,
-          r.phone,
-          r.cellInterest,
-          r.originChurch,
-          r.notes,
-          r.neighborhood,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        return hay.includes(query);
-      })
-    : baseFiltered;
+  let list = baseSource;
+  if (ui.membershipFilter !== 'todas') {
+    list = list.filter((r) => r.status === ui.membershipFilter);
+  }
+  if (effectiveSector !== 'Todos') {
+    list = list.filter((r) => resolveMembershipSector(r) === effectiveSector);
+  }
+  if (ui.membershipReason !== 'todas') {
+    list = list.filter((r) => String(r.reason || '') === ui.membershipReason);
+  }
+  if (query) {
+    list = list.filter((r) => {
+      const hay = [
+        r.fullName,
+        r.phone,
+        r.cellInterest,
+        r.originChurch,
+        r.notes,
+        r.neighborhood,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(query);
+    });
+  }
 
-  const filtered = [...searched].sort((a, b) => {
+  const filtered = [...list].sort((a, b) => {
     if (ui.membershipSort === 'az') {
       return String(a.fullName || '').localeCompare(String(b.fullName || ''), 'pt-BR', {
         sensitivity: 'base',
       });
     }
+    if (ui.membershipSort === 'za') {
+      return String(b.fullName || '').localeCompare(String(a.fullName || ''), 'pt-BR', {
+        sensitivity: 'base',
+      });
+    }
+    if (ui.membershipSort === 'antigos') {
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    }
     return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
   });
+
+  const activeFilterCount =
+    (ui.membershipFilter !== 'todas' ? 1 : 0) +
+    (!lockedSector && ui.membershipSector !== 'Todos' ? 1 : 0) +
+    (ui.membershipReason !== 'todas' ? 1 : 0) +
+    (ui.membershipSort !== 'recentes' ? 1 : 0);
+
+  const sortOptions = [
+    { id: 'az', label: 'Nome (A–Z)' },
+    { id: 'za', label: 'Nome (Z–A)' },
+    { id: 'recentes', label: 'Mais recentes' },
+    { id: 'antigos', label: 'Mais antigos' },
+  ];
+
+  const statusOptions = [
+    { id: 'todas', label: 'Todos' },
+    { id: 'aprovada', label: 'Aprovado' },
+    { id: 'pendente', label: 'Pendente' },
+    { id: 'recusada', label: 'Recusado' },
+  ];
 
   const statusLabel = {
     pendente: 'Pendente',
@@ -1103,44 +1129,138 @@ function renderMembershipQueue(canDecide = true) {
       ${
         ui.membershipListOpen
           ? `
-        <div class="stack-sm" style="padding-top:10px; border-top:1px solid var(--border-hairline);">
-          <div class="filter-bar">
-            <div class="search-wrap">
-              <span class="search-icon">${icon('search', 16)}</span>
-              <input
-                type="search"
-                class="input"
-                id="membership-search-input"
-                placeholder="Buscar por nome, telefone ou bairro"
-                value="${escapeHtml(ui.membershipSearch || '')}"
-                aria-label="Buscar membro por nome, telefone ou bairro"
-              />
-            </div>
-            <div class="segmented" role="tablist" aria-label="Ordenar lista de membros">
-              <button type="button" class="seg-btn ${ui.membershipSort === 'az' ? 'is-active' : ''}" data-action="sort-membership" data-value="az">
-                A-Z
-              </button>
-              <button type="button" class="seg-btn ${ui.membershipSort !== 'az' ? 'is-active' : ''}" data-action="sort-membership" data-value="recentes">
-                Mais recentes
-              </button>
-            </div>
+        <div class="membership-toolbar" style="padding-top:10px; border-top:1px solid var(--border-hairline);">
+          <div class="search-wrap">
+            <span class="search-icon">${icon('search', 16)}</span>
+            <input
+              type="search"
+              class="input"
+              id="membership-search-input"
+              placeholder="Buscar por nome, telefone ou bairro"
+              value="${escapeHtml(ui.membershipSearch || '')}"
+              aria-label="Buscar membro por nome, telefone ou bairro"
+            />
           </div>
 
-          <div class="filter-bar">
-            <div class="segmented" role="tablist" aria-label="Filtrar solicitações de membresia">
-              <button type="button" class="seg-btn ${ui.membershipFilter === 'pendente' ? 'is-active' : ''}" data-action="filter-membership" data-value="pendente">
-                Pendentes (${counts.pendente})
-              </button>
-              <button type="button" class="seg-btn ${ui.membershipFilter === 'aprovada' ? 'is-active' : ''}" data-action="filter-membership" data-value="aprovada">
-                Aprovadas (${counts.aprovada})
-              </button>
-              <button type="button" class="seg-btn ${ui.membershipFilter === 'recusada' ? 'is-active' : ''}" data-action="filter-membership" data-value="recusada">
-                Recusadas (${counts.recusada})
-              </button>
-              <button type="button" class="seg-btn ${ui.membershipFilter === 'todas' ? 'is-active' : ''}" data-action="filter-membership" data-value="todas">
-                Todas (${counts.todas})
-              </button>
-            </div>
+          <div class="filter-popover-wrap" id="membership-popover-wrap">
+            <button
+              type="button"
+              class="filter-icon-btn ${ui.membershipPopoverOpen ? 'is-open' : ''} ${activeFilterCount > 0 ? 'has-active' : ''}"
+              data-action="toggle-membership-popover"
+              aria-label="Filtrar e ordenar"
+              aria-expanded="${ui.membershipPopoverOpen ? 'true' : 'false'}"
+              aria-haspopup="true"
+            >
+              ${icon('sliders', 18)}
+              ${
+                activeFilterCount > 0
+                  ? `<span class="filter-active-count" aria-label="${activeFilterCount} filtro(s) ativo(s)">${activeFilterCount}</span>`
+                  : ''
+              }
+            </button>
+
+            ${
+              ui.membershipPopoverOpen
+                ? `<div class="filter-popover" role="dialog" aria-label="Opções de ordenação e filtros">
+                    <div class="filter-popover-group">
+                      <span class="filter-popover-label">Ordenação</span>
+                      <div class="filter-option-list">
+                        ${sortOptions
+                          .map(
+                            (opt) => `
+                          <button
+                            type="button"
+                            class="filter-option-btn ${ui.membershipSort === opt.id ? 'is-active' : ''}"
+                            data-action="sort-membership"
+                            data-value="${escapeHtml(opt.id)}"
+                          >${escapeHtml(opt.label)}</button>
+                        `
+                          )
+                          .join('')}
+                      </div>
+                    </div>
+
+                    <div class="filter-popover-group">
+                      <span class="filter-popover-label">Status</span>
+                      <div class="filter-option-list">
+                        ${statusOptions
+                          .map(
+                            (opt) => `
+                          <button
+                            type="button"
+                            class="filter-option-btn ${ui.membershipFilter === opt.id ? 'is-active' : ''}"
+                            data-action="filter-membership"
+                            data-value="${escapeHtml(opt.id)}"
+                          >${escapeHtml(opt.label)}</button>
+                        `
+                          )
+                          .join('')}
+                      </div>
+                    </div>
+
+                    <div class="filter-popover-group">
+                      <span class="filter-popover-label">Setor</span>
+                      ${
+                        lockedSector
+                          ? `<div class="row-wrap" style="gap:6px; align-items:center;">
+                              ${icon('lock', 13)}
+                              ${sectorBadge(lockedSector)}
+                            </div>`
+                          : `<div class="filter-option-list">
+                              <button type="button" class="filter-option-btn ${ui.membershipSector === 'Todos' ? 'is-active' : ''}" data-action="filter-membership-sector" data-value="Todos">Todos</button>
+                              ${SECTORS.map(
+                                (sec) => `
+                                <button
+                                  type="button"
+                                  class="filter-option-btn ${ui.membershipSector === sec ? 'is-active' : ''}"
+                                  data-action="filter-membership-sector"
+                                  data-value="${escapeHtml(sec)}"
+                                >${escapeHtml(sec)}</button>
+                              `
+                              ).join('')}
+                            </div>`
+                      }
+                    </div>
+
+                    <div class="filter-popover-group">
+                      <span class="filter-popover-label">Modalidade de entrada</span>
+                      <div class="filter-option-list filter-option-list-col">
+                        <button
+                          type="button"
+                          class="filter-option-btn ${ui.membershipReason === 'todas' ? 'is-active' : ''}"
+                          data-action="filter-membership-reason"
+                          data-value="todas"
+                        >
+                          <span>Todas</span>
+                          ${ui.membershipReason === 'todas' ? icon('check', 13) : ''}
+                        </button>
+                        ${MEMBERSHIP_OPTIONS.map(
+                          (opt) => `
+                          <button
+                            type="button"
+                            class="filter-option-btn ${ui.membershipReason === opt ? 'is-active' : ''}"
+                            data-action="filter-membership-reason"
+                            data-value="${escapeHtml(opt)}"
+                          >
+                            <span>${escapeHtml(opt)}</span>
+                            ${ui.membershipReason === opt ? icon('check', 13) : ''}
+                          </button>
+                        `
+                        ).join('')}
+                      </div>
+                    </div>
+
+                    <div class="filter-popover-footer">
+                      <button type="button" class="filter-clear-btn" data-action="reset-membership-filters" ${activeFilterCount === 0 ? 'disabled' : ''}>
+                        Limpar filtros
+                      </button>
+                      <button type="button" class="btn btn-outline btn-sm" style="min-height:30px; padding:2px 10px; font-size:12px;" data-action="toggle-membership-popover">
+                        Fechar
+                      </button>
+                    </div>
+                  </div>`
+                : ''
+            }
           </div>
         </div>
 
@@ -1401,12 +1521,6 @@ function renderFinanceSimulator(canEdit) {
 
 function renderFinanceView(canEdit = false) {
   const totals = computeFinanceTotals(appState.financeTransactions);
-  const fixedTotal = appState.financeTransactions
-    .filter((t) => t.type === 'saida' && t.costType === 'fixo')
-    .reduce((s, t) => s + Number(t.amount || 0), 0);
-  const flexibleTotal = appState.financeTransactions
-    .filter((t) => t.type === 'saida' && t.costType !== 'fixo')
-    .reduce((s, t) => s + Number(t.amount || 0), 0);
 
   const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
   const expenseCats = appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
@@ -1414,45 +1528,8 @@ function renderFinanceView(canEdit = false) {
   const filtered =
     ui.financeFilter === 'todos' ? sorted : sorted.filter((t) => t.type === ui.financeFilter);
 
-  const subTabNav = `
-    <div class="filter-bar">
-      <div class="segmented" role="tablist" aria-label="Alternar caixa real e simulador">
-        <button type="button" class="seg-btn ${ui.financeSubTab === 'caixa' ? 'is-active' : ''}" data-action="switch-finance-subtab" data-value="caixa">
-          Caixa real
-        </button>
-        <button type="button" class="seg-btn ${ui.financeSubTab === 'simulador' ? 'is-active' : ''}" data-action="switch-finance-subtab" data-value="simulador">
-          Simulador de cenários
-        </button>
-      </div>
-    </div>
-  `;
-
-  if (ui.financeSubTab === 'simulador') {
-    return `
-      <div class="page-header">
-        <div class="row-between" style="flex-wrap:wrap; gap:10px;">
-          <h1 class="page-title">Financeiro</h1>
-          ${renderDownloadMetricsButton('financeiro')}
-        </div>
-      </div>
-      ${subTabNav}
-      ${renderFinanceSimulator(canEdit)}
-    `;
-  }
-
-  return `
-    <div class="page-header">
-      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
-        <h1 class="page-title">Financeiro</h1>
-        ${renderDownloadMetricsButton('financeiro')}
-      </div>
-    </div>
-
-    ${subTabNav}
-
-    ${
-      canEdit
-        ? `
+  const quickActionsBar = canEdit
+    ? `
       <div class="finance-quick-actions">
         <button type="button" class="btn-quick-tx btn-quick-income" data-action="open-finance-entry" data-tx-type="entrada">
           ${icon('plus', 20)}
@@ -1477,24 +1554,64 @@ function renderFinanceView(canEdit = false) {
           : ''
       }
     `
-        : ''
-    }
+    : '';
 
-    <div class="stats-grid stats-grid-3">
-      <div class="stat-card">
-        <span class="stat-label">Entradas</span>
-        <span class="stat-value stat-green mono">${escapeHtml(formatBRL(totals.income))}</span>
+  const kpiStrip = `
+    <div class="finance-kpi-strip" aria-label="Resumo financeiro">
+      <div class="finance-kpi-item">
+        <span class="finance-kpi-label">Entradas</span>
+        <span class="finance-kpi-value is-income">${escapeHtml(formatBRL(totals.income))}</span>
       </div>
-      <div class="stat-card">
-        <span class="stat-label">Saídas</span>
-        <span class="stat-value stat-danger mono">${escapeHtml(formatBRL(totals.expense))}</span>
-        <span class="stat-note">Fixos: ${escapeHtml(formatBRL(fixedTotal))} · Flexíveis: ${escapeHtml(formatBRL(flexibleTotal))}</span>
+      <div class="finance-kpi-item">
+        <span class="finance-kpi-label">Saídas</span>
+        <span class="finance-kpi-value is-expense">${escapeHtml(formatBRL(totals.expense))}</span>
       </div>
-      <div class="stat-card">
-        <span class="stat-label">Saldo atual</span>
-        <span class="stat-value ${totals.balance >= 0 ? 'stat-blue' : 'stat-danger'} mono">${escapeHtml(formatBRL(totals.balance))}</span>
+      <div class="finance-kpi-item">
+        <span class="finance-kpi-label">Saldo</span>
+        <span class="finance-kpi-value ${totals.balance >= 0 ? 'is-income' : 'is-expense'}">${escapeHtml(formatBRL(totals.balance))}</span>
       </div>
     </div>
+  `;
+
+  const subTabNav = `
+    <div class="filter-bar">
+      <div class="segmented" role="tablist" aria-label="Alternar caixa real e simulador">
+        <button type="button" class="seg-btn ${ui.financeSubTab === 'caixa' ? 'is-active' : ''}" data-action="switch-finance-subtab" data-value="caixa">
+          Caixa real
+        </button>
+        <button type="button" class="seg-btn ${ui.financeSubTab === 'simulador' ? 'is-active' : ''}" data-action="switch-finance-subtab" data-value="simulador">
+          Simulador de cenários
+        </button>
+      </div>
+    </div>
+  `;
+
+  if (ui.financeSubTab === 'simulador') {
+    return `
+      <div class="page-header">
+        <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+          <h1 class="page-title">Financeiro</h1>
+          ${renderDownloadMetricsButton('financeiro')}
+        </div>
+      </div>
+      ${quickActionsBar}
+      ${kpiStrip}
+      ${subTabNav}
+      ${renderFinanceSimulator(canEdit)}
+    `;
+  }
+
+  return `
+    <div class="page-header">
+      <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+        <h1 class="page-title">Financeiro</h1>
+        ${renderDownloadMetricsButton('financeiro')}
+      </div>
+    </div>
+
+    ${quickActionsBar}
+    ${kpiStrip}
+    ${subTabNav}
 
     <details class="collapsible" open>
       <summary>
@@ -1521,7 +1638,6 @@ function renderFinanceView(canEdit = false) {
               .map((tx) => {
                 const isConfirming = ui.confirmDelete?.type === 'tx' && ui.confirmDelete?.id === tx.id;
                 const isIncome = tx.type === 'entrada';
-                const costText = !isIncome ? (tx.costType === 'fixo' ? 'Gasto fixo' : 'Gasto flexível') : '';
                 const hasReceipt = Boolean(tx.receipt?.dataUrl || tx.receipt?.storagePath);
                 const receiptAction = hasReceipt
                   ? `<button type="button" class="receipt-link" data-action="download-receipt" data-id="${escapeHtml(tx.id)}" title="${escapeHtml(tx.receipt.fileName || 'nota.pdf')}">
@@ -1529,30 +1645,36 @@ function renderFinanceView(canEdit = false) {
                       <span>PDF</span>
                     </button>`
                   : canEdit
-                    ? `<label class="btn btn-outline btn-sm" style="cursor:pointer; min-height:30px; padding:4px 9px; font-size:11px;">
+                    ? `<label class="btn btn-outline btn-sm" style="cursor:pointer; min-height:28px; padding:2px 8px; font-size:11px;">
                         ${icon('upload', 12)}
-                        <span>Anexar</span>
+                        <span>PDF</span>
                         <input type="file" class="file-input-hidden" data-action="attach-receipt" data-id="${escapeHtml(tx.id)}" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
                       </label>`
-                    : '';
-                const titleText = tx.description || tx.category || (isIncome ? 'Entrada' : 'Saída');
+                    : `<span class="tx-status-muted">Sem PDF</span>`;
+                const originText = tx.description
+                  ? tx.category && tx.description !== tx.category
+                    ? `${tx.category} — ${tx.description}`
+                    : tx.description
+                  : tx.category || (isIncome ? 'Entrada' : 'Saída');
+                const payMethod = tx.paymentMethod || '';
                 return `
                   <div class="recent-tx-row">
-                    <div class="recent-tx-main">
-                      <span class="recent-tx-title">${escapeHtml(titleText)}</span>
-                      <span class="recent-tx-meta">
-                        <span>${escapeHtml(formatDateBR(tx.date))}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>${escapeHtml(tx.category || (isIncome ? 'Entrada' : 'Saída'))}</span>
-                        ${tx.paymentMethod ? `<span aria-hidden="true">·</span><span>${escapeHtml(tx.paymentMethod)}</span>` : ''}
-                        ${costText ? `<span aria-hidden="true">·</span><span class="cost-tag ${tx.costType === 'fixo' ? 'cost-tag-fixo' : 'cost-tag-flexivel'}">${escapeHtml(costText)}</span>` : ''}
-                      </span>
+                    <div class="recent-tx-inline" style="flex:1;">
+                      <span class="recent-tx-date">${escapeHtml(formatDateBR(tx.date))}</span>
+                      <span class="recent-tx-sep" aria-hidden="true">·</span>
+                      <span class="recent-tx-title" style="white-space:normal;">${escapeHtml(originText)}</span>
+                      ${
+                        payMethod
+                          ? `<span class="recent-tx-sep" aria-hidden="true">·</span><span class="pay-chip">${escapeHtml(payMethod)}</span>`
+                          : ''
+                      }
                     </div>
                     <div class="recent-tx-right">
-                      ${receiptAction}
                       <span class="recent-tx-amount ${isIncome ? 'stat-green' : 'stat-danger'}">
                         ${isIncome ? '+' : '-'} ${escapeHtml(formatBRL(tx.amount))}
                       </span>
+                      <span class="recent-tx-sep" aria-hidden="true">·</span>
+                      ${receiptAction}
                       ${
                         canEdit
                           ? isConfirming
@@ -1561,7 +1683,7 @@ function renderFinanceView(canEdit = false) {
                                 <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>
                               </div>`
                             : `<button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="tx" data-id="${escapeHtml(tx.id)}" aria-label="Excluir lançamento">
-                                ${icon('trash', 15)}
+                                ${icon('trash', 14)}
                               </button>`
                           : ''
                       }
@@ -1660,142 +1782,140 @@ function renderFinanceView(canEdit = false) {
 function renderInspireSchoolView() {
   const unlocked = Boolean(ui.authUser) && getRoleLevel(ui.role) >= getRoleLevel('lider');
   const canEditLessons = isDeveloper();
-  const badgeText = appState.inspireSchool?.badge || 'Novidade / Em construção';
   const rawYt = appState.inspireSchool?.youtubeUrl || '';
   const embedUrl = toYouTubeEmbedUrl(rawYt);
   const tracks = appState.inspireSchool?.tracks || [];
+  const defaultCovers = [
+    EDITORIAL_IMAGES.bibleStudy,
+    EDITORIAL_IMAGES.cellLivingRoom,
+    EDITORIAL_IMAGES.fellowship,
+  ];
+
+  const renderLessonCard = (t, idx) => {
+    const coverSrc = t.coverUrl || defaultCovers[idx % defaultCovers.length];
+    const hasVideo = Boolean(toYouTubeEmbedUrl(t.youtubeUrl || ''));
+    const tagText = hasVideo ? 'Novidade' : 'Em construção';
+    const tagClass = hasVideo ? 'is-novidade' : 'is-construcao';
+    const progressPct = unlocked ? (hasVideo ? 40 : idx === 0 ? 25 : 0) : 0;
+
+    return `
+      <article class="inspire-lesson-card ${unlocked ? '' : 'is-locked'}">
+        <div class="inspire-thumb-wrap">
+          <img
+            class="inspire-thumb-media"
+            src="${escapeHtml(coverSrc)}"
+            alt="${escapeHtml(t.title)}"
+            loading="lazy"
+            referrerPolicy="no-referrer"
+          />
+          <span class="inspire-thumb-tag ${tagClass}">${tagText}</span>
+          ${
+            !unlocked
+              ? `<div class="inspire-lock-overlay" aria-label="Conteúdo bloqueado">
+                  <div class="inspire-lock-circle">${icon('lock', 18)}</div>
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="inspire-progress-track" aria-hidden="true">
+          <div class="inspire-progress-fill" style="width:${progressPct}%;"></div>
+        </div>
+        <div class="inspire-lesson-body">
+          <div class="row-between" style="align-items:flex-start; gap:8px;">
+            <h3 class="inspire-lesson-title">${escapeHtml(t.title)}</h3>
+            ${
+              unlocked && canEditLessons
+                ? `<button type="button" class="btn btn-ghost btn-sm" style="padding:2px 5px;" data-action="delete-inspire-aula" data-id="${escapeHtml(t.id)}" aria-label="Remover aula">
+                    ${icon('trash', 13)}
+                  </button>`
+                : ''
+            }
+          </div>
+          ${t.summary ? `<p class="inspire-lesson-summary">${escapeHtml(t.summary)}</p>` : ''}
+          ${
+            unlocked && hasVideo
+              ? `<div class="video-embed-slot" style="margin-top:6px;">
+                  <iframe src="${escapeHtml(toYouTubeEmbedUrl(t.youtubeUrl))}" title="${escapeHtml(t.title)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>
+                </div>`
+              : ''
+          }
+        </div>
+      </article>
+    `;
+  };
 
   return `
     <div class="page-header">
-      <div class="row-wrap" style="gap:10px; align-items:center;">
-        <h1 class="page-title">Inspire School</h1>
-        <span class="construction-badge">${escapeHtml(badgeText)}</span>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+        <div class="row-wrap" style="gap:10px; align-items:center;">
+          <h1 class="page-title">Inspire School</h1>
+          <span class="inspire-thumb-tag is-construcao" style="position:static;">Em construção</span>
+        </div>
+        ${
+          !unlocked
+            ? `<button type="button" class="btn btn-outline btn-sm" data-action="open-auth-modal">
+                ${icon('lock', 14)}
+                <span>Entrar</span>
+              </button>`
+            : renderDownloadMetricsButton()
+        }
       </div>
     </div>
 
     ${
-      !unlocked
-        ? `
-      <section class="card locked-panel">
-        <div class="locked-icon-circle">${icon('lock', 24)}</div>
-        <h2 class="card-title">Acesso restrito</h2>
-        <p style="margin:0; max-width:440px; font-size:14px; color:var(--text-secondary);">
-          A Inspire School é liberada a partir do nível <strong>Líder</strong> via cascata de acesso. Entre com sua conta autorizada para acessar as aulas.
-        </p>
-        <div class="row-wrap" style="justify-content:center; padding-top:4px;">
-          <button type="button" class="btn btn-primary" data-action="open-auth-modal">
-            ${icon('lock', 15)}
-            <span>Entrar com e-mail</span>
-          </button>
-          <button type="button" class="btn btn-outline" data-action="go-tab" data-tab="membresia">
-            ${icon('userPlus', 15)}
-            <span>Solicitar membresia</span>
-          </button>
-        </div>
-      </section>
-    `
-        : `
-      <section class="card stack-md">
-        <div class="video-embed-slot">
-          ${
-            embedUrl
-              ? `<iframe src="${escapeHtml(embedUrl)}" title="Inspire School — Aula em vídeo" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>`
-              : `<div class="stack-sm" style="align-items:center; text-align:center; padding:24px; color:var(--text-muted);">
-                  ${icon('play', 32)}
-                  <strong style="color:var(--text-primary); font-size:15px;">Slot preparado para embed do YouTube</strong>
-                  <span style="font-size:13px; max-width:420px;">Configure o link do YouTube nas Configurações (Desenvolvedor) quando a aula for publicada.</span>
-                </div>`
-          }
-        </div>
-      </section>
-
-      ${
-        canEditLessons
-          ? `
-        <details class="collapsible">
-          <summary>
-            <div class="summary-left">
-              <span class="summary-title">${icon('plus', 16)} Nova aula (inspire_school_aulas)</span>
+      unlocked && embedUrl
+        ? `<section class="card">
+            <div class="video-embed-slot">
+              <iframe src="${escapeHtml(embedUrl)}" title="Inspire School — Aula em vídeo" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>
             </div>
-            <span class="summary-chevron">${icon('chevronDown', 18)}</span>
-          </summary>
-          <div class="collapsible-body">
-            <form id="form-inspire-aula" class="form-grid form-grid-2" style="padding-top:14px;">
-              <div class="field">
-                <label class="label" for="aula-title">Título</label>
-                <input class="input" id="aula-title" name="title" required placeholder="Ex.: Aula 01 — Fundamentos" />
-              </div>
-              <div class="field">
-                <label class="label" for="aula-yt">Link YouTube (opcional)</label>
-                <input class="input mono" id="aula-yt" name="youtubeUrl" type="url" placeholder="https://www.youtube.com/watch?v=..." />
-              </div>
-              <div class="field field-full">
-                <label class="label" for="aula-summary">Resumo</label>
-                <textarea class="textarea" id="aula-summary" name="summary" placeholder="Breve descrição do conteúdo da aula"></textarea>
-              </div>
-              <div class="field field-full">
-                <label class="label" for="aula-cover">Capa da aula (bucket público midias-ibve)</label>
-                <input class="input" id="aula-cover" name="coverFile" type="file" accept="image/*" />
-              </div>
-              <div class="field-full">
-                <button type="submit" class="btn btn-primary btn-sm">
-                  ${icon('plus', 14)}
-                  <span>Salvar aula</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </details>
-      `
-          : ''
-      }
+          </section>`
+        : ''
+    }
 
-      <details class="collapsible" open>
+    ${
+      unlocked && canEditLessons
+        ? `
+      <details class="collapsible">
         <summary>
           <div class="summary-left">
-            <span class="summary-title">${icon('bookOpen', 16)} Aulas e trilhas</span>
-            <span class="summary-sub">${tracks.length} registro(s)</span>
+            <span class="summary-title">${icon('plus', 16)} Nova aula</span>
           </div>
           <span class="summary-chevron">${icon('chevronDown', 18)}</span>
         </summary>
         <div class="collapsible-body">
-          <div class="item-list">
-            ${tracks
-              .map((t) => {
-                const ytEmbed = toYouTubeEmbedUrl(t.youtubeUrl || '');
-                return `
-              <div class="item-row">
-                <div class="row-between">
-                  <div class="row-wrap" style="gap:8px; align-items:center;">
-                    <strong style="font-size:14px; font-weight:600;">${escapeHtml(t.title)}</strong>
-                    <span class="inspire-tag">Inspire</span>
-                  </div>
-                  ${
-                    canEditLessons
-                      ? `<button type="button" class="btn btn-ghost btn-sm" data-action="delete-inspire-aula" data-id="${escapeHtml(t.id)}" aria-label="Remover aula">
-                          ${icon('trash', 14)}
-                        </button>`
-                      : ''
-                  }
-                </div>
-                ${t.coverUrl ? `<div class="media-frame" style="aspect-ratio:16/9; max-width:340px;">${renderMediaImg(t.coverUrl, t.title)}</div>` : ''}
-                <p style="margin:0; font-size:13px; color:var(--text-secondary);">${escapeHtml(t.summary)}</p>
-                ${
-                  ytEmbed
-                    ? `<div class="video-embed-slot" style="margin-top:8px;">
-                        <iframe src="${escapeHtml(ytEmbed)}" title="${escapeHtml(t.title)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>
-                      </div>`
-                    : ''
-                }
-              </div>
-            `;
-              })
-              .join('')}
-          </div>
+          <form id="form-inspire-aula" class="form-grid form-grid-2" style="padding-top:14px;">
+            <div class="field">
+              <label class="label" for="aula-title">Título</label>
+              <input class="input" id="aula-title" name="title" required placeholder="Ex.: Aula 01 — Fundamentos" />
+            </div>
+            <div class="field">
+              <label class="label" for="aula-yt">Link YouTube (opcional)</label>
+              <input class="input mono" id="aula-yt" name="youtubeUrl" type="url" placeholder="https://www.youtube.com/watch?v=..." />
+            </div>
+            <div class="field field-full">
+              <label class="label" for="aula-summary">Resumo</label>
+              <textarea class="textarea" id="aula-summary" name="summary" placeholder="Breve descrição do conteúdo da aula"></textarea>
+            </div>
+            <div class="field field-full">
+              <label class="label" for="aula-cover">Capa da aula (bucket público midias-ibve)</label>
+              <input class="input" id="aula-cover" name="coverFile" type="file" accept="image/*" />
+            </div>
+            <div class="field-full">
+              <button type="submit" class="btn btn-primary btn-sm">
+                ${icon('plus', 14)}
+                <span>Salvar aula</span>
+              </button>
+            </div>
+          </form>
         </div>
       </details>
     `
+        : ''
     }
+
+    <div class="inspire-track-grid">
+      ${tracks.map((t, idx) => renderLessonCard(t, idx)).join('')}
+    </div>
   `;
 }
 
@@ -1808,7 +1928,7 @@ function renderVisitante() {
   if (ui.tab === 'celulas') {
     const query = ui.cellSearch.trim().toLowerCase();
     const activeSectorFilter = lockedSector || ui.cellSector;
-    const cells = scopedCells.filter((cell) => {
+    const filteredCells = scopedCells.filter((cell) => {
       const matchesSector = activeSectorFilter === 'Todos' || cell.sector === activeSectorFilter;
       const matchesSearch =
         !query ||
@@ -1819,13 +1939,40 @@ function renderVisitante() {
       return matchesSector && matchesSearch;
     });
 
+    const cells = [...filteredCells].sort((a, b) => {
+      if (ui.cellSort === 'za') {
+        return String(b.name || '').localeCompare(String(a.name || ''), 'pt-BR', { sensitivity: 'base' });
+      }
+      if (ui.cellSort === 'mais-membros') {
+        return Number(b.fixedMembers || 0) - Number(a.fixedMembers || 0);
+      }
+      if (ui.cellSort === 'menos-membros') {
+        return Number(a.fixedMembers || 0) - Number(b.fixedMembers || 0);
+      }
+      return String(a.name || '').localeCompare(String(b.name || ''), 'pt-BR', { sensitivity: 'base' });
+    });
+
+    const activeCellFilterCount =
+      (!lockedSector && ui.cellSector !== 'Todos' ? 1 : 0) +
+      (ui.cellSort !== 'az' ? 1 : 0);
+
+    const cellSortOptions = [
+      { id: 'az', label: 'Nome (A–Z)' },
+      { id: 'za', label: 'Nome (Z–A)' },
+      { id: 'mais-membros', label: 'Mais membros' },
+      { id: 'menos-membros', label: 'Menos membros' },
+    ];
+
     return `
       <div class="page-header">
-        <h1 class="page-title">Células</h1>
+        <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+          <h1 class="page-title">Células</h1>
+          ${renderDownloadMetricsButton()}
+        </div>
       </div>
 
-      <section class="card stack-md">
-        <div class="filter-bar">
+      <section class="card stack-sm">
+        <div class="membership-toolbar">
           <div class="search-wrap">
             <span class="search-icon">${icon('search', 16)}</span>
             <input
@@ -1837,19 +1984,77 @@ function renderVisitante() {
               aria-label="Buscar célula por bairro ou nome"
             />
           </div>
-          ${
-            lockedSector
-              ? `<div class="row-wrap" style="gap:8px; align-items:center;" aria-label="Setor vinculado">
-                  ${icon('lock', 14)}
-                  ${sectorBadge(lockedSector)}
-                </div>`
-              : `<div class="segmented" role="tablist" aria-label="Filtrar células por setor">
-                  <button type="button" class="seg-btn ${ui.cellSector === 'Todos' ? 'is-active' : ''}" data-action="filter-cell-sector" data-value="Todos">Todos</button>
-                  <button type="button" class="seg-btn ${ui.cellSector === 'Azul' ? 'is-active-azul' : ''}" data-action="filter-cell-sector" data-value="Azul">Azul</button>
-                  <button type="button" class="seg-btn ${ui.cellSector === 'Verde' ? 'is-active-verde' : ''}" data-action="filter-cell-sector" data-value="Verde">Verde</button>
-                  <button type="button" class="seg-btn ${ui.cellSector === 'Vermelho' ? 'is-active-vermelho' : ''}" data-action="filter-cell-sector" data-value="Vermelho">Vermelho</button>
-                </div>`
-          }
+
+          <div class="filter-popover-wrap" id="cell-popover-wrap">
+            <button
+              type="button"
+              class="filter-icon-btn ${ui.cellPopoverOpen ? 'is-open' : ''} ${activeCellFilterCount > 0 ? 'has-active' : ''}"
+              data-action="toggle-cell-popover"
+              aria-label="Filtrar e ordenar células"
+              aria-expanded="${ui.cellPopoverOpen ? 'true' : 'false'}"
+              aria-haspopup="true"
+            >
+              ${icon('sliders', 18)}
+              ${activeCellFilterCount > 0 ? '<span class="filter-active-dot" aria-label="Filtro ativo"></span>' : ''}
+            </button>
+
+            ${
+              ui.cellPopoverOpen
+                ? `<div class="filter-popover" role="dialog" aria-label="Opções de filtro e ordenação de células">
+                    <div class="filter-popover-group">
+                      <span class="filter-popover-label">Ordenação</span>
+                      <div class="filter-option-list">
+                        ${cellSortOptions
+                          .map(
+                            (opt) => `
+                          <button
+                            type="button"
+                            class="filter-option-btn ${ui.cellSort === opt.id ? 'is-active' : ''}"
+                            data-action="sort-cells"
+                            data-value="${escapeHtml(opt.id)}"
+                          >${escapeHtml(opt.label)}</button>
+                        `
+                          )
+                          .join('')}
+                      </div>
+                    </div>
+
+                    <div class="filter-popover-group">
+                      <span class="filter-popover-label">Setor</span>
+                      ${
+                        lockedSector
+                          ? `<div class="row-wrap" style="gap:6px; align-items:center;">
+                              ${icon('lock', 13)}
+                              ${sectorBadge(lockedSector)}
+                            </div>`
+                          : `<div class="filter-option-list">
+                              <button type="button" class="filter-option-btn ${ui.cellSector === 'Todos' ? 'is-active' : ''}" data-action="filter-cell-sector" data-value="Todos">Todos</button>
+                              ${SECTORS.map(
+                                (sec) => `
+                                <button
+                                  type="button"
+                                  class="filter-option-btn ${ui.cellSector === sec ? 'is-active' : ''}"
+                                  data-action="filter-cell-sector"
+                                  data-value="${escapeHtml(sec)}"
+                                >${escapeHtml(sec)}</button>
+                              `
+                              ).join('')}
+                            </div>`
+                      }
+                    </div>
+
+                    <div class="filter-popover-footer">
+                      <button type="button" class="filter-clear-btn" data-action="clear-cell-filters" ${activeCellFilterCount === 0 && !ui.cellSearch ? 'disabled' : ''}>
+                        Limpar filtros
+                      </button>
+                      <button type="button" class="btn btn-outline btn-sm" style="min-height:30px; padding:2px 10px; font-size:12px;" data-action="toggle-cell-popover">
+                        Fechar
+                      </button>
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
         </div>
         <div class="meta-inline">
           <span>${cells.length} célula(s) encontrada(s)</span>
@@ -1859,13 +2064,7 @@ function renderVisitante() {
       ${
         cells.length > 0
           ? `<div class="grid-2">${cells
-              .map((c, idx) =>
-                renderCellCard(c, {
-                  showAlerts: false,
-                  showWhatsApp: true,
-                  editorialImage: CELL_EDITORIAL_PHOTOS[idx % CELL_EDITORIAL_PHOTOS.length],
-                })
-              )
+              .map((c) => renderCellCard(c, { showAlerts: false, showWhatsApp: true }))
               .join('')}</div>`
           : `<div class="card empty-state">${icon('search', 24)}<span>Nenhuma célula encontrada com esse filtro.</span><button type="button" class="btn btn-outline btn-sm" data-action="clear-cell-filters">Limpar filtros</button></div>`
       }
@@ -1931,12 +2130,65 @@ function renderVisitante() {
     `;
   }
 
-  // Início (Visitante / Membro) — banner paisagem (16:9) com vídeo simulado de culto festivo
-  const nextActivity = [...appState.activities]
-    .filter((a) => a.status === 'futura')
-    .sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
-  const totalFixed = scopedCells.reduce((sum, c) => sum + Number(c.fixedMembers || 0), 0);
+  // Início (Hub de Jornada — Visitante / Membro)
   const customVideoUrl = String(appState.church.bannerVideoUrl || '').trim();
+  const isLoggedIn = Boolean(ui.authUser);
+  const memberEmail = ui.authUser?.email || '';
+  const memberDisplayName = memberEmail
+    ? memberEmail
+        .split('@')[0]
+        .replace(/[._-]+/g, ' ')
+        .replace(/\b\w/g, (ch) => ch.toUpperCase())
+    : '';
+  const hasApprovedRequest = memberEmail
+    ? appState.membershipRequests.some(
+        (r) => String(r.email || '').toLowerCase() === memberEmail.toLowerCase() && r.status === 'aprovada'
+      )
+    : false;
+  const nextStepLabel =
+    isLoggedIn && (hasApprovedRequest || getRoleLevel(ui.authUser.role_base) >= getRoleLevel('lider'))
+      ? 'Encontrar uma célula'
+      : 'Pedir membresia';
+  const nextStepTab =
+    isLoggedIn && (hasApprovedRequest || getRoleLevel(ui.authUser.role_base) >= getRoleLevel('lider'))
+      ? 'celulas'
+      : 'membresia';
+
+  const memberHubCard = isLoggedIn
+    ? `
+      <section class="member-hub-card editorial-enter" aria-label="Cartão de membro">
+        <div class="member-hub-info">
+          <div class="member-hub-avatar">${icon('users', 18)}</div>
+          <div class="member-hub-text">
+            <span class="member-hub-name">${escapeHtml(memberDisplayName)}</span>
+            <span class="member-hub-status">
+              <span class="member-hub-status-dot" aria-hidden="true"></span>
+              <span>${ui.authUser.ativo === false ? 'Inativo' : 'Ativo'}</span>
+            </span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="go-tab" data-tab="${nextStepTab}">
+          <span>${nextStepLabel}</span>
+        </button>
+      </section>
+    `
+    : `
+      <section class="member-hub-card editorial-enter" aria-label="Convite de próximo passo">
+        <div class="member-hub-info">
+          <div class="member-hub-avatar">${icon('userPlus', 18)}</div>
+          <div class="member-hub-text">
+            <span class="member-hub-name">Próximo passo</span>
+            <span class="member-hub-status">
+              <span class="member-hub-status-dot is-guest" aria-hidden="true"></span>
+              <span>Visitante</span>
+            </span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="go-tab" data-tab="membresia">
+          <span>Pedir membresia</span>
+        </button>
+      </section>
+    `;
 
   return `
     <section class="video-banner ${ui.bannerPlaying ? 'is-playing' : ''} editorial-enter" aria-label="Banner em vídeo do culto festivo">
@@ -1961,17 +2213,11 @@ function renderVisitante() {
       }
       <div class="video-banner-scrim"></div>
       <div class="video-banner-content">
-        <h1 class="video-banner-title">${escapeHtml(appState.church.name)}</h1>
-        <div class="video-banner-actions">
-          <div class="row-wrap">
-            <button type="button" class="btn btn-primary" data-action="go-tab" data-tab="celulas">
-              ${icon('users', 16)}
-              <span>Encontrar célula</span>
-            </button>
-            <button type="button" class="btn btn-outline" style="background:rgba(255,255,255,0.92);" data-action="go-tab" data-tab="membresia">
-              ${icon('userPlus', 16)}
-              <span>Solicitar membresia</span>
-            </button>
+        <span class="banner-year-theme">${escapeHtml(appState.church.yearTheme || '2026 Aprofundando na Verdade')}</span>
+        <div class="row-between" style="align-items:flex-end; gap:10px; flex-wrap:wrap;">
+          <div class="banner-brand-row">
+            <span class="banner-logo-slot">${getLogoMarkup(28)}</span>
+            <h1 class="video-banner-title">${escapeHtml(appState.church.name)}</h1>
           </div>
           <button type="button" class="video-play-btn" data-action="toggle-banner-play" aria-label="${ui.bannerPlaying ? 'Pausar prévia' : 'Reproduzir prévia'}">
             ${icon(ui.bannerPlaying ? 'pause' : 'play', 14)}
@@ -1984,75 +2230,44 @@ function renderVisitante() {
       </div>
     </section>
 
-    <div class="stats-grid stats-grid-3 editorial-enter">
-      <div class="stat-card">
-        <span class="stat-label">Células ativas</span>
-        <span class="stat-value">${scopedCells.length}</span>
-        <span class="stat-note">${lockedSector ? `Setor ${escapeHtml(lockedSector)}` : 'Setores Azul, Verde e Vermelho'}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Membros em células</span>
-        <span class="stat-value">${totalFixed}</span>
-        <span class="stat-note">${lockedSector ? `Escopo: Setor ${escapeHtml(lockedSector)}` : 'Referência inicial (~150)'}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Próximas atividades</span>
-        <span class="stat-value">${appState.activities.filter((a) => a.status === 'futura').length}</span>
-        <span class="stat-note">${nextActivity ? escapeHtml(formatDateBR(nextActivity.date)) : 'Sem agenda'}</span>
-      </div>
-    </div>
+    ${memberHubCard}
 
-    <div class="grid-2 editorial-enter">
-      <section class="card stack-md">
-        <div>
-          <h2 class="card-title">Próxima atividade</h2>
-        </div>
-        ${
-          nextActivity
-            ? `
-          <div class="media-frame" style="aspect-ratio:16/9;">
-            ${renderMediaImg(getActivityEditorialImage(nextActivity, 0), nextActivity.title)}
-          </div>
-          <div class="stack-sm" style="gap:4px;">
-            <strong style="font-size:16px; color:var(--text-primary);">${escapeHtml(nextActivity.title)}</strong>
-            <div class="meta-inline">
-              <span>${escapeHtml(formatDateBR(nextActivity.date))} às ${escapeHtml(nextActivity.time)}</span>
-              <span aria-hidden="true">·</span>
-              <span>${escapeHtml(nextActivity.location)}</span>
-            </div>
-            <p style="margin:4px 0 0; font-size:13px; color:var(--text-secondary);">${escapeHtml(nextActivity.description)}</p>
-          </div>
-          <div class="row-wrap">
-            <button type="button" class="btn btn-outline btn-sm" data-action="go-tab" data-tab="atividades">
-              ${icon('calendar', 14)}
-              <span>Ver todas as atividades</span>
-            </button>
-          </div>
-        `
-            : `<p style="margin:0; font-size:14px; color:var(--text-muted);">Nenhuma atividade futura cadastrada.</p>`
-        }
-      </section>
+    <nav class="hub-shortcut-grid editorial-enter" aria-label="Atalhos principais">
+      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="celulas">
+        ${icon('users', 22)}
+        <span>Células</span>
+      </button>
+      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="inspire-school">
+        ${icon('bookOpen', 22)}
+        <span>Inspire</span>
+      </button>
+      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="atividades">
+        ${icon('calendar', 22)}
+        <span>Agenda</span>
+      </button>
+      <button type="button" class="hub-shortcut-btn" data-action="open-pix-modal">
+        ${icon('wallet', 22)}
+        <span>Ofertar</span>
+      </button>
+    </nav>
 
-      <section class="card stack-md">
-        <div>
-          <h2 class="card-title">Vida em célula</h2>
-        </div>
-        <div class="media-frame" style="aspect-ratio:16/9;">
-          ${renderMediaImg(EDITORIAL_IMAGES.cellLivingRoom, 'Encontro em célula nos lares')}
-        </div>
-        <p style="margin:0; font-size:14px; color:var(--text-secondary); line-height:1.55;">
-          Encontros semanais nos lares para comunhão, estudo bíblico e cuidado mútuo. Busque pelo bairro ou setor mais próximo.
-        </p>
-        <div class="row-wrap">
-          <button type="button" class="btn btn-green btn-sm" data-action="go-tab" data-tab="celulas">
-            ${icon('search', 14)}
-            <span>Buscar por bairro ou setor</span>
-          </button>
-        </div>
-      </section>
-    </div>
-
-    ${renderPixCard()}
+    <section class="visit-info-card editorial-enter" aria-label="Culto de domingo e endereço">
+      <div class="visit-info-main">
+        <span class="visit-info-time">${icon('clock', 15)} ${escapeHtml(appState.church.serviceSchedule || 'Domingo às 18h30')}</span>
+        <span class="visit-info-address">${icon('mapPin', 14)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}</span>
+      </div>
+      <a
+        href="${escapeHtml(appState.church.instagramUrl || 'https://www.instagram.com/ibvidaeesperanca/')}"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="footer-ig-link"
+        style="font-size:12px;"
+        aria-label="Instagram oficial IB Vida e Esperança"
+      >
+        ${icon('instagram', 15)}
+        <span>@ibvidaeesperanca</span>
+      </a>
+    </section>
   `;
 }
 
@@ -2711,12 +2926,15 @@ function renderLeadershipManagement() {
 
   return `
     <div class="page-header">
-      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+      <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
         <h1 class="page-title">Liderança e células</h1>
-        <button type="button" class="btn btn-primary btn-sm" data-action="open-new-cell">
-          ${icon('plus', 14)}
-          <span>Nova célula</span>
-        </button>
+        <div class="row-wrap" style="gap:8px; align-items:center;">
+          ${renderDownloadMetricsButton('pastor')}
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-new-cell">
+            ${icon('plus', 14)}
+            <span>Nova célula</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -3294,6 +3512,135 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'cell-detail') {
+    const cell = getScopedCells().find((c) => c.id === ui.modal.id) || (canManageLeadership() ? appState.cells.find((c) => c.id === ui.modal.id) : null);
+    if (!cell) {
+      closeModal();
+      return;
+    }
+    const summary = getCellSummary(cell);
+    const meetings = [...(cell.meetings || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const waMessage = `Olá ${cell.leaderName}, encontrei a ${cell.name} (${cell.neighborhood}) no IBVE Sistema e gostaria de informações sobre o próximo encontro.`;
+    const waUrl = buildWhatsAppUrl(cell.leaderPhone, waMessage);
+    const isConfirmingDelete = ui.confirmDelete?.type === 'cell' && ui.confirmDelete?.id === cell.id;
+    const canManageThis = Boolean(ui.modal.showManage) && canManageLeadership();
+    const showAlertsHere = Boolean(ui.modal.showAlerts);
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop is-drawer" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-cell-detail">
+          <div class="modal-head">
+            <div class="row-wrap" style="gap:8px; align-items:center;">
+              <h2 class="modal-title" id="modal-title-cell-detail">${escapeHtml(cell.name)}</h2>
+              ${sectorBadge(cell.sector)}
+            </div>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+
+          <div class="stack-md">
+            <div class="stack-sm" style="font-size:13px; color:var(--text-secondary);">
+              <div class="row-wrap" style="gap:6px; align-items:center;">${icon('mapPin', 14)}<span>${escapeHtml(cell.neighborhood)} · ${escapeHtml(cell.address)}</span></div>
+              <div class="row-wrap" style="gap:6px; align-items:center;">${icon('clock', 14)}<span>${escapeHtml(cell.schedule)}</span></div>
+              <div>Líder: <strong style="color:var(--text-primary); font-weight:600;">${escapeHtml(cell.leaderName)}</strong></div>
+            </div>
+
+            ${showAlertsHere ? renderAlertsBlock(summary.alerts) : ''}
+
+            <div class="cell-metrics">
+              <div>
+                <div class="cell-metric-label">Membros fixos</div>
+                <div class="cell-metric-val">${escapeHtml(cell.fixedMembers)}</div>
+              </div>
+              <div>
+                <div class="cell-metric-label">Anterior</div>
+                <div class="cell-metric-val">${summary.previousPresent !== null ? escapeHtml(summary.previousPresent) : '—'}</div>
+              </div>
+              <div>
+                <div class="cell-metric-label">Última presença</div>
+                <div class="cell-metric-val">${summary.latestPresent !== null ? escapeHtml(summary.latestPresent) : '—'}</div>
+              </div>
+            </div>
+
+            ${
+              meetings.length > 0 && ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
+                ? `<div class="stack-sm" style="padding-top:8px; border-top:1px solid var(--border-hairline);">
+                    <span class="filter-popover-label">Histórico recente</span>
+                    <div class="item-list">
+                      ${meetings
+                        .slice(0, 5)
+                        .map(
+                          (m) => `
+                        <div class="item-row" style="padding:8px 0; gap:2px;">
+                          <div class="row-between" style="font-size:13px;">
+                            <strong class="mono" style="font-size:12px;">${escapeHtml(formatDateBR(m.date))}</strong>
+                            <span class="cell-count-chip">${escapeHtml(m.present)} / ${escapeHtml(m.fixedMembers ?? cell.fixedMembers)}</span>
+                          </div>
+                          ${m.notes ? `<span style="font-size:12px; color:var(--text-muted);">${escapeHtml(m.notes)}</span>` : ''}
+                        </div>
+                      `
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            <div class="row-wrap" style="gap:8px; padding-top:4px;">
+              ${
+                ui.modal.showWhatsApp !== false
+                  ? `<a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-green btn-sm">
+                      ${icon('message', 15)}
+                      <span>WhatsApp do líder</span>
+                    </a>`
+                  : ''
+              }
+              ${
+                canManageThis
+                  ? `<button type="button" class="btn btn-outline btn-sm" data-action="open-edit-cell" data-id="${escapeHtml(cell.id)}">
+                      ${icon('edit', 14)}
+                      <span>Editar / Líder</span>
+                    </button>
+                    <button type="button" class="btn btn-danger btn-sm" data-action="ask-delete" data-type="cell" data-id="${escapeHtml(cell.id)}">
+                      ${icon('trash', 14)}
+                      <span>Excluir</span>
+                    </button>`
+                  : ''
+              }
+            </div>
+
+            ${
+              isConfirmingDelete
+                ? `<div class="inline-confirm">
+                    <span>Excluir esta célula e seu histórico?</span>
+                    <div class="row-wrap">
+                      <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                      <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'pix') {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop is-drawer" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-pix">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-pix">Ofertar</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          ${renderPixCard()}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'cropper' && ui.cropper) {
     modalRoot.innerHTML = `
       <div class="modal-backdrop" data-action="close-modal-backdrop">
@@ -3439,8 +3786,8 @@ function renderLoginGate() {
     <div class="auth-gate">
       <div class="auth-card">
         <div class="auth-brand">
-          <div class="auth-logo-slot">${getLogoMarkup(36)}</div>
-          <h1 class="auth-title">IBVE Sistema</h1>
+          <div class="auth-logo-slot">${getLogoMarkup(40)}</div>
+          <h1 class="auth-title">${escapeHtml(appState.church.name)}</h1>
         </div>
 
         ${
@@ -3473,7 +3820,9 @@ function renderLoginGate() {
         }
       </div>
 
-      <p class="auth-gate-footer">${escapeHtml(appState.church.name)}</p>
+      <p class="auth-gate-footer">
+        ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}
+      </p>
     </div>
   `;
 
@@ -3552,9 +3901,9 @@ function renderApp() {
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-inner">
-          <button type="button" class="brand-btn" data-action="brand-click" aria-label="IBVE Sistema">
+          <button type="button" class="brand-btn" data-action="brand-click" aria-label="${escapeHtml(appState.church.name)}">
             <span class="brand-logo-slot">${getLogoMarkup(24)}</span>
-            <span class="brand-wordmark">IBVE Sistema</span>
+            <span class="brand-wordmark">${escapeHtml(appState.church.name)}</span>
           </button>
 
           <div class="role-switcher" style="gap:8px;">
@@ -3612,17 +3961,26 @@ function renderApp() {
       <footer class="app-footer">
         <div class="footer-inner">
           <div class="footer-top">
-            <span>IBVE Sistema · ${escapeHtml(appState.church.name)}</span>
+            <span>${escapeHtml(appState.church.name)} · ${escapeHtml(appState.church.yearTheme || '2026 Aprofundando na Verdade')}</span>
             <span>${escapeHtml(isGuest ? 'Modo visitante' : syncStatus.label)}</span>
           </div>
-          ${
-            ui.authUser
-              ? `<div class="footer-pending">
-                  <strong>Pendências de levantamento:</strong>
-                  Confirmar se os 6 supervisores são 1 casal por setor (Azul, Verde e Vermelho), total exato de células/líderes e média de ~150 membros.
-                </div>`
-              : ''
-          }
+          <div class="footer-church-row">
+            <div class="footer-meta-group">
+              <span>${icon('mapPin', 13)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}</span>
+              <span aria-hidden="true">·</span>
+              <span>Pr. Presidente: <strong>${escapeHtml(appState.church.pastorHandle || '@robertob.barreto')}</strong></span>
+            </div>
+            <a
+              href="${escapeHtml(appState.church.instagramUrl || 'https://www.instagram.com/ibvidaeesperanca/')}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="footer-ig-link"
+              aria-label="Instagram oficial IB Vida e Esperança"
+            >
+              ${icon('instagram', 14)}
+              <span>@ibvidaeesperanca</span>
+            </a>
+          </div>
         </div>
       </footer>
 
@@ -3649,8 +4007,18 @@ function renderApp() {
 /* -------------------------------------------------------------------------- */
 
 async function handleClick(event) {
+  const clickedOutsideMembershipPopover =
+    ui.membershipPopoverOpen && !event.target.closest('#membership-popover-wrap');
+  const clickedOutsideCellPopover =
+    ui.cellPopoverOpen && !event.target.closest('#cell-popover-wrap');
+  if (clickedOutsideMembershipPopover) ui.membershipPopoverOpen = false;
+  if (clickedOutsideCellPopover) ui.cellPopoverOpen = false;
+
   const target = event.target.closest('[data-action]');
-  if (!target) return;
+  if (!target) {
+    if (clickedOutsideMembershipPopover || clickedOutsideCellPopover) renderApp();
+    return;
+  }
 
   const action = target.dataset.action;
 
@@ -3731,6 +4099,19 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'toggle-cell-popover') {
+    ui.cellPopoverOpen = !ui.cellPopoverOpen;
+    renderApp();
+    return;
+  }
+
+  if (action === 'sort-cells') {
+    const val = target.dataset.value || 'az';
+    ui.cellSort = ['az', 'za', 'mais-membros', 'menos-membros'].includes(val) ? val : 'az';
+    renderApp();
+    return;
+  }
+
   if (action === 'filter-cell-sector') {
     const lockedSector = getLockedSector();
     if (lockedSector) return;
@@ -3742,7 +4123,26 @@ async function handleClick(event) {
   if (action === 'clear-cell-filters') {
     ui.cellSearch = '';
     ui.cellSector = getLockedSector() || 'Todos';
+    ui.cellSort = 'az';
     renderApp();
+    return;
+  }
+
+  if (action === 'open-cell-detail') {
+    ui.modal = {
+      type: 'cell-detail',
+      id: target.dataset.id,
+      showWhatsApp: target.dataset.showWhatsapp !== '0',
+      showManage: target.dataset.showManage === '1',
+      showAlerts: target.dataset.showAlerts === '1',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-pix-modal') {
+    ui.modal = { type: 'pix' };
+    renderModal();
     return;
   }
 
@@ -3767,18 +4167,49 @@ async function handleClick(event) {
 
   if (action === 'toggle-membership-list') {
     ui.membershipListOpen = !ui.membershipListOpen;
+    if (!ui.membershipListOpen) ui.membershipPopoverOpen = false;
+    renderApp();
+    return;
+  }
+
+  if (action === 'toggle-membership-popover') {
+    ui.membershipPopoverOpen = !ui.membershipPopoverOpen;
     renderApp();
     return;
   }
 
   if (action === 'sort-membership') {
-    ui.membershipSort = target.dataset.value === 'az' ? 'az' : 'recentes';
+    const val = target.dataset.value || 'recentes';
+    ui.membershipSort = ['az', 'za', 'recentes', 'antigos'].includes(val) ? val : 'recentes';
     renderApp();
     return;
   }
 
   if (action === 'filter-membership') {
-    ui.membershipFilter = target.dataset.value;
+    ui.membershipFilter = target.dataset.value || 'todas';
+    renderApp();
+    return;
+  }
+
+  if (action === 'filter-membership-sector') {
+    const lockedSector = getLockedSector();
+    if (lockedSector) return;
+    ui.membershipSector = target.dataset.value || 'Todos';
+    renderApp();
+    return;
+  }
+
+  if (action === 'filter-membership-reason') {
+    ui.membershipReason = target.dataset.value || 'todas';
+    renderApp();
+    return;
+  }
+
+  if (action === 'reset-membership-filters') {
+    ui.membershipFilter = 'todas';
+    ui.membershipSector = getLockedSector() || 'Todos';
+    ui.membershipReason = 'todas';
+    ui.membershipSort = 'recentes';
     renderApp();
     return;
   }
@@ -4002,6 +4433,7 @@ async function handleClick(event) {
         cells: appState.cells.filter((c) => c.id !== pending.id),
       });
       if (ui.authUser) notifyRemoteResult(await deleteCelula(pending.id));
+      if (ui.modal?.type === 'cell-detail' && ui.modal?.id === pending.id) closeModal();
       showToast('Célula removida.', 'success');
     } else if (pending.type === 'mtg') {
       const allowedCell = getScopedCells().some((c) => c.id === ui.leaderCellId);
@@ -5125,7 +5557,19 @@ document.addEventListener('change', handleChange);
 document.addEventListener('input', handleInput);
 document.addEventListener('submit', handleSubmit);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ui.modal) closeModal();
+  if (e.key === 'Escape') {
+    if (ui.modal) {
+      closeModal();
+    } else if (ui.membershipPopoverOpen || ui.cellPopoverOpen) {
+      ui.membershipPopoverOpen = false;
+      ui.cellPopoverOpen = false;
+      renderApp();
+    }
+  }
+  if ((e.key === 'Enter' || e.key === ' ') && e.target?.matches?.('.cell-card-compact[data-action="open-cell-detail"]')) {
+    e.preventDefault();
+    e.target.click();
+  }
 });
 
 renderApp();

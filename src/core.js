@@ -78,11 +78,16 @@ function createSeedState() {
     version: SCHEMA_VERSION,
     updatedAt: '2026-12-20T18:00:00.000Z',
     church: {
-      name: 'Igreja Batista Vida e Esperança',
+      name: 'IB Vida e Esperança',
       shortName: 'IBVE',
+      yearTheme: '2026 Aprofundando na Verdade',
+      serviceSchedule: 'Domingo às 18h30',
+      address: 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ',
+      pastorHandle: '@robertob.barreto',
+      instagramUrl: 'https://www.instagram.com/ibvidaeesperanca/',
       pixKey: 'financeiro@ibve-exemplo.org.br',
       pixKeyType: 'E-mail',
-      pixHolder: 'Igreja Batista Vida e Esperança',
+      pixHolder: 'IB Vida e Esperança',
       pixBank: 'Banco (confirmar dados oficiais)',
       logoDataUrl: null,
       logoFileName: null,
@@ -764,10 +769,24 @@ export function normalizeState(raw) {
   return {
     version: SCHEMA_VERSION,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : seed.updatedAt,
-    church: {
-      ...seed.church,
-      ...(raw.church && typeof raw.church === 'object' ? raw.church : {}),
-    },
+    church: (() => {
+      const merged = {
+        ...seed.church,
+        ...(raw.church && typeof raw.church === 'object' ? raw.church : {}),
+      };
+      if (!merged.name || merged.name === 'Igreja Batista Vida e Esperança') {
+        merged.name = seed.church.name;
+      }
+      if (!merged.pixHolder || merged.pixHolder === 'Igreja Batista Vida e Esperança') {
+        merged.pixHolder = seed.church.pixHolder;
+      }
+      if (!merged.yearTheme) merged.yearTheme = seed.church.yearTheme;
+      if (!merged.serviceSchedule) merged.serviceSchedule = seed.church.serviceSchedule;
+      if (!merged.address) merged.address = seed.church.address;
+      if (!merged.pastorHandle) merged.pastorHandle = seed.church.pastorHandle;
+      if (!merged.instagramUrl) merged.instagramUrl = seed.church.instagramUrl;
+      return merged;
+    })(),
     inspireSchool: {
       ...seed.inspireSchool,
       ...(raw.inspireSchool && typeof raw.inspireSchool === 'object' ? raw.inspireSchool : {}),

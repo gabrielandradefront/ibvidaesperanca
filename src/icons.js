@@ -42,6 +42,7 @@ const ICON_PATHS = {
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   logOut: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
   minus: '<path d="M5 12h14"/>',
+  instagram: '<rect x="2" y="2" width="20" height="20" rx="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" y1="6.5" x2="17.51" y2="6.5"/>',
 };
 
 /**
@@ -57,16 +58,16 @@ export function icon(name, size = 18, className = '') {
 }
 
 /**
- * Emblema institucional reservado enquanto a logo oficial não é enviada.
- * Referência sutil à identidade IBVE: coração verde e azul com cruz e pão.
+ * Emblema institucional reservado enquanto a logo oficial não é carregada de midias-ibve.
+ * Referência à gota e cruz em azul (#1700B8) e verde (#0EB81B) sobre fundo neutro.
  * @param {number} [size=26]
  * @returns {string}
  */
 export function ibveEmblemSvg(size = 26) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-    <path d="M18 30.2C18 30.2 5.5 22.8 5.5 13.6C5.5 9.6 8.6 6.5 12.4 6.5C14.7 6.5 16.7 7.6 18 9.4C19.3 7.6 21.3 6.5 23.6 6.5C27.4 6.5 30.5 9.6 30.5 13.6C30.5 22.8 18 30.2 18 30.2Z" stroke="#1700B8" stroke-width="2" fill="#EEF0FF"/>
-    <path d="M18 30.2C18 30.2 5.5 22.8 5.5 13.6C5.5 9.6 8.6 6.5 12.4 6.5C14.7 6.5 16.7 7.6 18 9.4V30.2Z" fill="#0EB81B" fill-opacity="0.22"/>
-    <path d="M18 11.2V23.2M13.6 15.2H22.4" stroke="#1700B8" stroke-width="2" stroke-linecap="round"/>
-    <path d="M13.8 24.4C13.8 22.5 15.7 21.2 18 21.2C20.3 21.2 22.2 22.5 22.2 24.4H13.8Z" fill="#0EB81B" fill-opacity="0.9"/>
+    <path d="M18 4.2C18 4.2 8.2 14.9 8.2 21.6C8.2 27.1 12.6 31.5 18 31.5C23.4 31.5 27.8 27.1 27.8 21.6C27.8 14.9 18 4.2 18 4.2Z" stroke="#1700B8" stroke-width="2" fill="#FFFFFF"/>
+    <path d="M18 4.2C18 4.2 8.2 14.9 8.2 21.6C8.2 27.1 12.6 31.5 18 31.5V4.2Z" fill="#0EB81B" fill-opacity="0.16"/>
+    <path d="M18 14.2V26.2M13.5 18.8H22.5" stroke="#1700B8" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M18 26.2V31.5" stroke="#0EB81B" stroke-width="2" stroke-linecap="round" stroke-opacity="0.55"/>
   </svg>`;
 }
