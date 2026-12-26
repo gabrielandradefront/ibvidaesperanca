@@ -74,21 +74,90 @@ export const PENDING_SURVEY_ITEMS = [
   },
 ];
 
+export const PASTORAL_BODY = {
+  president: {
+    name: 'Roberto Barreto',
+    role: 'Pastor Presidente',
+    handle: '@robertob.barreto',
+  },
+  ordainedDate: 'Consagrados em jul/2025',
+  pastors: [
+    'Lucas Tavares',
+    'Mariana Barreto Tavares',
+    'Silvia Esquerdo',
+    'Cristina Alencar Barreto',
+  ],
+};
+
+export const IBVE_MINISTRY_HIGHLIGHTS = [
+  {
+    id: 'hl_batismos',
+    label: 'Batismos',
+    title: 'Batismos e recepção de novos membros',
+    detail: 'Celebração pública de fé e acolhimento à família IBVE.',
+    imageKey: 'worshipHall',
+  },
+  {
+    id: 'hl_restaurados',
+    label: 'Encontro',
+    title: 'Encontro Restaurados',
+    detail: 'Tempo de cura, renovação espiritual e comunhão.',
+    imageKey: 'fellowship',
+  },
+  {
+    id: 'hl_multiplicacao',
+    label: 'Células',
+    title: 'Festa da Multiplicação',
+    detail: 'Celebração do crescimento dos setores e novas células.',
+    imageKey: 'cellLivingRoom',
+  },
+  {
+    id: 'hl_tradicionais',
+    label: 'Calendário',
+    title: 'Cantata de Natal e Festa na Roça',
+    detail: 'Eventos tradicionais que reúnem gerações na casa do Pai.',
+    imageKey: 'festiveBanner',
+  },
+  {
+    id: 'hl_evangelismo',
+    label: 'Rua',
+    title: 'Evangelismo de rua',
+    detail: 'Presença missionária e anúncio do evangelho em Bangu.',
+    imageKey: 'bibleStudy',
+  },
+  {
+    id: 'hl_marajo',
+    label: 'Missões',
+    title: '1ª expedição ao Marajó (2026)',
+    detail: 'Parceria Missão Tenda (igreja Viva).',
+    imageKey: 'worshipHall',
+  },
+];
+
 function createSeedState() {
   return {
     version: SCHEMA_VERSION,
     updatedAt: '2026-12-20T18:00:00.000Z',
     church: {
-      name: 'IB Vida e Esperança',
+      name: 'Igreja Batista Vida e Esperança (IBVE)',
       shortName: 'IBVE',
-      yearTheme: '2026 Aprofundando na Verdade',
-      serviceSchedule: 'Domingo às 18h30',
-      address: 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ',
+      yearTheme: '2026 — Aprofundando na Verdade',
+      serviceSchedule: 'Domingo, 18h30',
+      address: 'Rua Batuíra, 121 — Bangu, Rio de Janeiro',
+      publicEmail: 'ibve1962@gmail.com',
+      pastorName: 'Roberto Barreto',
       pastorHandle: '@robertob.barreto',
       instagramUrl: 'https://www.instagram.com/ibvidaeesperanca/',
+      welcomeMessage: 'Bem-vindo à família IBVE. Há espaço para você aqui na casa do Pai.',
+      sermonSummary: {
+        title: 'Aprofundando na Verdade',
+        verse: 'João 8:32',
+        note: 'Resumo semanal do culto de domingo em breve.',
+        url: '',
+      },
       pixKey: 'financeiro@ibve-exemplo.org.br',
       pixKeyType: 'E-mail',
-      pixHolder: 'IB Vida e Esperança',
+      pixHolder: 'Igreja Batista Vida e Esperança (IBVE)',
       pixBank: 'Banco (confirmar dados oficiais)',
       logoDataUrl: null,
       logoFileName: null,
@@ -330,80 +399,101 @@ function createSeedState() {
         id: 'act_01',
         title: 'Culto de Celebração Dominical',
         date: '2026-12-27',
-        time: '19h00',
-        location: 'Templo Principal',
+        time: '18h30',
+        location: 'Rua Batuíra, 121 — Bangu',
         category: 'Culto',
         status: 'futura',
-        description: 'Culto semanal da igreja com Ceia e recepção de visitantes.',
+        description: 'Nosso encontro semanal na casa do Pai. Há espaço para você aqui.',
         imageUrl: EDITORIAL_IMAGES.worshipHall,
       },
       {
         id: 'act_02',
-        title: 'Reunião de Alinhamento dos Setores',
-        date: '2027-01-09',
+        title: 'Encontro Restaurados',
+        date: '2027-01-16',
         time: '09h00',
-        location: 'Sala de Treinamento',
-        category: 'Liderança',
+        location: 'Templo IBVE',
+        category: 'Retiro / Encontro',
         status: 'futura',
-        description: 'Revisão do calendário trimestral e acompanhamento de multiplicações.',
-        imageUrl: EDITORIAL_IMAGES.bibleStudy,
+        description: 'Tempo especial de cuidado, cura e restauração para a família IBVE.',
+        imageUrl: EDITORIAL_IMAGES.fellowship,
       },
       {
         id: 'act_03',
-        title: 'Encontro de Integração de Novos Membros',
-        date: '2027-01-17',
-        time: '16h30',
-        location: 'Salão Anexo',
-        category: 'Membresia',
+        title: 'Festa da Multiplicação',
+        date: '2027-02-07',
+        time: '18h30',
+        location: 'Templo IBVE',
+        category: 'Células',
         status: 'futura',
-        description: 'Conversa introdutória sobre visão, valores e atuação em células.',
-        imageUrl: EDITORIAL_IMAGES.fellowship,
+        description: 'Celebração das células e setores Azul, Verde e Vermelho.',
+        imageUrl: EDITORIAL_IMAGES.cellLivingRoom,
       },
       {
         id: 'act_04',
-        title: 'Noite de Ação de Graças e Comunhão',
-        date: '2026-12-13',
-        time: '18h30',
-        location: 'Templo Principal',
-        category: 'Evento',
-        status: 'realizada',
-        description: 'Encerramento anual das células com participação dos três setores.',
-        imageUrl: EDITORIAL_IMAGES.fellowship,
+        title: 'Evangelismo de rua',
+        date: '2027-01-23',
+        time: '09h30',
+        location: 'Bangu — RJ',
+        category: 'Missões',
+        status: 'futura',
+        description: 'Ação evangelística da congregação levando a Palavra ao bairro.',
+        imageUrl: EDITORIAL_IMAGES.bibleStudy,
       },
       {
         id: 'act_05',
-        title: 'Batismo e Recepção de Membros',
-        date: '2026-11-29',
-        time: '10h00',
-        location: 'Templo Principal',
-        category: 'Membresia',
+        title: '1ª expedição ao Marajó (2026)',
+        date: '2026-07-18',
+        time: '—',
+        location: 'Ilha de Marajó — PA',
+        category: 'Missões',
         status: 'realizada',
-        description: 'Celebração de batismo público e acolhimento das famílias.',
+        description: 'Parceria Missão Tenda (igreja Viva).',
         imageUrl: EDITORIAL_IMAGES.worshipHall,
       },
       {
         id: 'act_06',
+        title: 'Cantata de Natal',
+        date: '2026-12-20',
+        time: '18h30',
+        location: 'Templo IBVE',
+        category: 'Evento',
+        status: 'realizada',
+        description: 'Noite especial de celebração do nascimento de Cristo.',
+        imageUrl: EDITORIAL_IMAGES.festiveBanner,
+      },
+      {
+        id: 'act_07',
+        title: 'Batismos e recepção de novos membros',
+        date: '2026-11-29',
+        time: '18h30',
+        location: 'Templo IBVE',
+        category: 'Membresia',
+        status: 'realizada',
+        description: 'Celebração de batismo público e acolhimento na família IBVE.',
+        imageUrl: EDITORIAL_IMAGES.worshipHall,
+      },
+      {
+        id: 'act_08',
+        title: 'Festa na Roça',
+        date: '2026-06-27',
+        time: '17h00',
+        location: 'Rua Batuíra, 121 — Bangu',
+        category: 'Comunhão',
+        status: 'realizada',
+        description: 'Confraternização anual com famílias e convidados.',
+        imageUrl: EDITORIAL_IMAGES.fellowship,
+      },
+      {
+        id: 'act_09',
         title: 'Noite Inspire Jovens',
-        date: '2027-01-23',
+        date: '2027-01-30',
         time: '19h30',
-        location: 'Templo Principal',
+        location: 'Templo IBVE',
         category: 'Jovens',
         tag: 'Inspire',
         status: 'futura',
         description: 'Louvor, palavra e comunhão voltada para jovens e adolescentes.',
         imageUrl: EDITORIAL_IMAGES.festiveBanner,
-      },
-      {
-        id: 'act_07',
-        title: 'Encontro Inspire de Comunhão',
-        date: '2026-12-05',
-        time: '18h00',
-        location: 'Salão Anexo',
-        category: 'Jovens',
-        tag: 'Inspire',
-        status: 'realizada',
-        description: 'Roda de conversa e café com a rede jovem.',
-        imageUrl: EDITORIAL_IMAGES.fellowship,
       },
     ],
     membershipRequests: [
@@ -537,6 +627,24 @@ function createSeedState() {
         amount: 410.00,
         costType: null,
         receipt: null,
+      },
+    ],
+    cellPrayerRequests: [
+      {
+        id: 'or_01',
+        cellId: 'cel_01',
+        author: 'Família Almeida',
+        text: 'Saúde e recuperação da dona Helena após cirurgia.',
+        status: 'ativo',
+        createdAt: '2026-12-17',
+      },
+      {
+        id: 'or_02',
+        cellId: 'cel_01',
+        author: 'Lucas',
+        text: 'Porta de emprego aberta em janeiro.',
+        status: 'ativo',
+        createdAt: '2026-12-19',
       },
     ],
     pendingSurvey: PENDING_SURVEY_ITEMS.map((item) => ({ ...item })),
@@ -774,17 +882,41 @@ export function normalizeState(raw) {
         ...seed.church,
         ...(raw.church && typeof raw.church === 'object' ? raw.church : {}),
       };
-      if (!merged.name || merged.name === 'Igreja Batista Vida e Esperança') {
+      if (
+        !merged.name ||
+        merged.name === 'Igreja Batista Vida e Esperança' ||
+        merged.name === 'IB Vida e Esperança'
+      ) {
         merged.name = seed.church.name;
       }
-      if (!merged.pixHolder || merged.pixHolder === 'Igreja Batista Vida e Esperança') {
+      if (
+        !merged.pixHolder ||
+        merged.pixHolder === 'Igreja Batista Vida e Esperança' ||
+        merged.pixHolder === 'IB Vida e Esperança'
+      ) {
         merged.pixHolder = seed.church.pixHolder;
       }
-      if (!merged.yearTheme) merged.yearTheme = seed.church.yearTheme;
-      if (!merged.serviceSchedule) merged.serviceSchedule = seed.church.serviceSchedule;
-      if (!merged.address) merged.address = seed.church.address;
+      if (!merged.yearTheme || merged.yearTheme === '2026 Aprofundando na Verdade') {
+        merged.yearTheme = seed.church.yearTheme;
+      }
+      if (!merged.serviceSchedule || merged.serviceSchedule === 'Domingo às 18h30') {
+        merged.serviceSchedule = seed.church.serviceSchedule;
+      }
+      if (
+        !merged.address ||
+        merged.address === 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ'
+      ) {
+        merged.address = seed.church.address;
+      }
+      if (!merged.publicEmail) merged.publicEmail = seed.church.publicEmail;
+      if (!merged.pastorName) merged.pastorName = seed.church.pastorName;
       if (!merged.pastorHandle) merged.pastorHandle = seed.church.pastorHandle;
       if (!merged.instagramUrl) merged.instagramUrl = seed.church.instagramUrl;
+      if (!merged.welcomeMessage) merged.welcomeMessage = seed.church.welcomeMessage;
+      merged.sermonSummary = {
+        ...seed.church.sermonSummary,
+        ...(merged.sermonSummary && typeof merged.sermonSummary === 'object' ? merged.sermonSummary : {}),
+      };
       return merged;
     })(),
     inspireSchool: {
@@ -831,6 +963,18 @@ export function normalizeState(raw) {
           ...tx,
         }))
       : seed.financeTransactions,
+    cellPrayerRequests: Array.isArray(raw.cellPrayerRequests)
+      ? raw.cellPrayerRequests
+          .filter((item) => item && item.cellId && item.text)
+          .map((item) => ({
+            id: item.id || generateId('or'),
+            cellId: String(item.cellId),
+            author: String(item.author || '').trim(),
+            text: String(item.text || '').trim(),
+            status: item.status === 'respondido' ? 'respondido' : 'ativo',
+            createdAt: item.createdAt || '2026-12-20',
+          }))
+      : seed.cellPrayerRequests,
     pendingSurvey:
       Array.isArray(raw.pendingSurvey) && raw.pendingSurvey.length > 0
         ? raw.pendingSurvey

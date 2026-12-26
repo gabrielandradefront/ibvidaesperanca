@@ -12,6 +12,8 @@ import {
   ALERT_RULES,
   DEFAULT_INCOME_SOURCES,
   DEFAULT_EXPENSE_CATEGORIES,
+  PASTORAL_BODY,
+  IBVE_MINISTRY_HIGHLIGHTS,
   normalizeRoleId,
   getRoleLevel,
   getAllowedRolesForBase,
@@ -61,6 +63,8 @@ import {
   uploadNotaFiscalPdf,
   getNotaFiscalSignedUrl,
   uploadMidiaIbve,
+  getOfflineQueueCount,
+  flushOfflineQueue,
 } from './supabase-sync.js';
 import { normalizeReceiptToPdfBlob, downloadReceiptPdf } from './pdf-receipt.js';
 
@@ -98,11 +102,13 @@ const ui = {
   membershipSort: 'recentes', // 'az' | 'za' | 'recentes' | 'antigos'
   membershipPopoverOpen: false,
   financeFilter: 'todos',
+  financePeriod: 'todos', // 'todos' | 'YYYY-MM'
   financeSubTab: 'caixa', // 'caixa' | 'simulador'
   lastFinanceConfirmation: '',
   selectedScenarioId: appState.financeScenarios?.[0]?.id || '',
+  prayerFilter: 'todos', // 'todos' | 'orando' | 'respondido'
   // Confirmações inline (sem window.confirm)
-  confirmDelete: null, // ex.: { type: 'tx' | 'act' | 'cell' | 'mtg' | 'reset', id: string }
+  confirmDelete: null, // ex.: { type: 'tx' | 'act' | 'cell' | 'mtg' | 'prayer' | 'reset', id: string }
   // Edições em modal
   cropper: null,
   modal: null,
@@ -367,7 +373,13 @@ function exportMetricsCsv(requestedScope = '') {
   }
 
   if (allowedScope === 'financeiro' && baseLevel >= getRoleLevel('financeiro')) {
-    const txs = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const selectedPeriod = ui.financePeriod && ui.financePeriod !== 'todos' ? ui.financePeriod : 'todos';
+    const allTxs = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const txs =
+      selectedPeriod === 'todos'
+        ? allTxs
+        : allTxs.filter((t) => String(t.date || '').slice(0, 7) === selectedPeriod);
+    const periodLabel = selectedPeriod === 'todos' ? 'Todos os períodos' : formatMonthYearLabel(selectedPeriod);
     const totals = computeFinanceTotals(txs);
     const fixedTotal = txs.filter((t) => t.type === 'saida' && t.costType === 'fixo').reduce((s, t) => s + Number(t.amount || 0), 0);
     const flexTotal = txs.filter((t) => t.type === 'saida' && t.costType !== 'fixo').reduce((s, t) => s + Number(t.amount || 0), 0);
@@ -381,11 +393,12 @@ function exportMetricsCsv(requestedScope = '') {
     const rows = [
       ['RESUMO FINANCEIRO IBVE'],
       ['Data de exportação', formatDateBR(stamp)],
+      ['Período selecionado', periodLabel],
       ['Total Entradas (R$)', formatCsvNumber(totals.income)],
       ['Total Saídas (R$)', formatCsvNumber(totals.expense)],
       ['Saídas Fixas (R$)', formatCsvNumber(fixedTotal)],
       ['Saídas Flexíveis (R$)', formatCsvNumber(flexTotal)],
-      ['Saldo Atual (R$)', formatCsvNumber(totals.balance)],
+      ['Saldo do período (R$)', formatCsvNumber(totals.balance)],
       [],
       ['TOTAIS POR CATEGORIA / FONTE'],
       ['Tipo', 'Categoria / Fonte', 'Total (R$)'],
@@ -407,8 +420,14 @@ function exportMetricsCsv(requestedScope = '') {
         t.receipt?.fileName || (t.receipt?.storagePath ? 'PDF anexado' : 'Sem anexo'),
       ]),
     ];
-    triggerCsvDownload(`ibve-financeiro-${stamp}.csv`, rows);
-    showToast('Métricas financeiras exportadas em CSV.', 'success');
+    const fileSuffix = selectedPeriod === 'todos' ? stamp : `${selectedPeriod}-${stamp}`;
+    triggerCsvDownload(`ibve-financeiro-${fileSuffix}.csv`, rows);
+    showToast(
+      selectedPeriod === 'todos'
+        ? 'Métricas financeiras exportadas em CSV.'
+        : `Métricas de ${periodLabel} exportadas em CSV.`,
+      'success'
+    );
     return;
   }
 
@@ -535,8 +554,12 @@ const DENSITY_BY_ROLE = {
 
 function notifyRemoteResult(res, offlineLabel) {
   if (!res || res.ok) return;
-  if (res.error === 'Offline.' || String(res.error || '').startsWith('Offline')) {
-    if (offlineLabel) showToast(offlineLabel);
+  if (res.offline || res.error === 'Offline.' || String(res.error || '').startsWith('Offline')) {
+    if (res.queued) {
+      showToast('Sem internet: alteração salva e será enviada automaticamente ao reconectar.');
+    } else if (offlineLabel) {
+      showToast(offlineLabel);
+    }
     return;
   }
   // Aviso discreto caso RLS ou esquema do banco recusem escrita (cache local permanece salvo)
@@ -546,6 +569,12 @@ function notifyRemoteResult(res, offlineLabel) {
 async function syncFromSupabase(silent = false) {
   if (ui.syncing) return;
   ui.syncing = true;
+  if (ui.authUser && (typeof navigator === 'undefined' || navigator.onLine !== false) && getOfflineQueueCount() > 0) {
+    const queueRes = await flushOfflineQueue();
+    if (queueRes.flushed > 0) {
+      showToast(`${queueRes.flushed} alteração(ões) pendente(s) enviada(s) ao Supabase.`, 'success');
+    }
+  }
   const scope = getActiveScope();
   const res = await loadRemoteSnapshot(scope);
   ui.syncing = false;
@@ -577,7 +606,11 @@ async function syncFromSupabase(silent = false) {
       inspireSchool: nextInspire,
     });
     if (!silent) {
-      showToast('Dados sincronizados com o Supabase.', 'success');
+      if (res.errors?.length) {
+        showToast(`Sincronizado parcialmente (${res.errors.length} tabela(s) em cache local/RLS).`, 'default');
+      } else {
+        showToast('Dados sincronizados com o Supabase.', 'success');
+      }
     }
     renderApp();
   } else if (!silent && res.errors?.length) {
@@ -853,8 +886,11 @@ function renderActivitiesView(canManage = false) {
         ${
           showPhotos
             ? `<div class="activity-editorial-row">
-                <div class="media-frame">
+                <div class="media-frame media-frame-scrim">
                   ${renderMediaImg(getActivityEditorialImage(act, idx), act.title)}
+                  <div class="media-frame-caption">
+                    <span>${escapeHtml(act.category || 'Agenda')}</span>
+                  </div>
                 </div>
                 ${textContent}
               </div>`
@@ -875,6 +911,8 @@ function renderActivitiesView(canManage = false) {
     `;
   };
 
+  const publicEmail = appState.church.publicEmail || 'ibve1962@gmail.com';
+
   return `
     <div class="page-header">
       <h1 class="page-title">Atividades</h1>
@@ -882,8 +920,12 @@ function renderActivitiesView(canManage = false) {
 
     <section class="visit-info-card" aria-label="Horário de culto e endereço">
       <div class="visit-info-main">
-        <span class="visit-info-time">${icon('clock', 15)} Culto: ${escapeHtml(appState.church.serviceSchedule || 'Domingo às 18h30')}</span>
-        <span class="visit-info-address">${icon('mapPin', 14)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}</span>
+        <span class="visit-info-time">${icon('clock', 15)} Culto: ${escapeHtml(appState.church.serviceSchedule || 'Domingo, 18h30')}</span>
+        <span class="visit-info-address">${icon('mapPin', 14)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro')}</span>
+        <a href="mailto:${escapeHtml(publicEmail)}" class="footer-contact-link" style="font-size:12px;">
+          ${icon('mail', 13)}
+          <span>${escapeHtml(publicEmail)}</span>
+        </a>
       </div>
       <a
         href="${escapeHtml(appState.church.instagramUrl || 'https://www.instagram.com/ibvidaeesperanca/')}"
@@ -891,12 +933,43 @@ function renderActivitiesView(canManage = false) {
         rel="noopener noreferrer"
         class="footer-ig-link"
         style="font-size:12px;"
-        aria-label="Instagram oficial IB Vida e Esperança"
+        aria-label="Instagram oficial Igreja Batista Vida e Esperança (IBVE)"
       >
         ${icon('instagram', 15)}
         <span>@ibvidaeesperanca</span>
       </a>
     </section>
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('calendar', 16)} Frentes, encontros e missões IBVE</span>
+          <span class="summary-sub">${IBVE_MINISTRY_HIGHLIGHTS.length} destaques da nossa caminhada</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body" style="padding-top:14px;">
+        <div class="highlights-grid">
+          ${IBVE_MINISTRY_HIGHLIGHTS.map((item) => {
+            const imgSrc = EDITORIAL_IMAGES[item.imageKey] || EDITORIAL_IMAGES.worshipHall;
+            return `
+              <article class="highlight-card">
+                <div class="highlight-cover">
+                  <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(item.title)}" loading="lazy" referrerPolicy="no-referrer" />
+                  <div class="highlight-cover-scrim">
+                    <span class="highlight-cover-label">${escapeHtml(item.label)}</span>
+                  </div>
+                </div>
+                <div class="highlight-body">
+                  <strong class="highlight-title">${escapeHtml(item.title)}</strong>
+                  <p class="highlight-detail">${escapeHtml(item.detail)}</p>
+                </div>
+              </article>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    </details>
 
     ${
       canManage
@@ -1527,14 +1600,179 @@ function renderFinanceSimulator(canEdit) {
   `;
 }
 
+const MONTH_NAMES_PT = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+
+const MONTH_SHORT_PT = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+];
+
+function formatMonthYearLabel(ym) {
+  const match = /^(\d{4})-(\d{2})$/.exec(String(ym || ''));
+  if (!match) return String(ym || 'Todos os períodos');
+  const monthIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
+  return `${MONTH_NAMES_PT[monthIdx]} / ${match[1]}`;
+}
+
+function formatMonthShort(ym) {
+  const match = /^(\d{4})-(\d{2})$/.exec(String(ym || ''));
+  if (!match) return String(ym || '');
+  const monthIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
+  return `${MONTH_SHORT_PT[monthIdx]}/${match[1].slice(2)}`;
+}
+
+function getFinancePeriods(txs) {
+  const set = new Set();
+  for (const tx of txs || []) {
+    const ym = String(tx.date || '').slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(ym)) set.add(ym);
+  }
+  return [...set].sort((a, b) => b.localeCompare(a));
+}
+
+function formatCompactBRL(value) {
+  const num = Number(value || 0);
+  if (num >= 1000) {
+    const k = num / 1000;
+    return `R$ ${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1).replace('.', ',')}k`;
+  }
+  return `R$ ${Math.round(num)}`;
+}
+
+function renderFinanceComparisonChart(allTxs, selectedPeriod) {
+  const periodsAsc = getFinancePeriods(allTxs).slice(0, 6).reverse();
+  if (periodsAsc.length === 0) return '';
+
+  const buckets = periodsAsc.map((ym) => {
+    let income = 0;
+    let expense = 0;
+    for (const tx of allTxs) {
+      if (String(tx.date || '').slice(0, 7) !== ym) continue;
+      if (tx.type === 'entrada') income += Number(tx.amount || 0);
+      else if (tx.type === 'saida') expense += Number(tx.amount || 0);
+    }
+    return { ym, income, expense };
+  });
+
+  const maxValue = Math.max(
+    1,
+    ...buckets.flatMap((b) => [b.income, b.expense])
+  );
+
+  return `
+    <div class="finance-chart-card" aria-label="Gráfico de entradas versus saídas">
+      <div class="finance-chart-head">
+        <span class="finance-chart-title">Entradas vs Saídas</span>
+        <div class="finance-chart-legend">
+          <span class="finance-legend-item">
+            <span class="finance-legend-dot is-income" aria-hidden="true"></span>
+            Entradas
+          </span>
+          <span class="finance-legend-item">
+            <span class="finance-legend-dot is-expense" aria-hidden="true"></span>
+            Saídas
+          </span>
+        </div>
+      </div>
+      <div class="finance-chart-grid">
+        ${buckets
+          .map((b) => {
+            const incomePct = b.income > 0 ? Math.max(4, Math.round((b.income / maxValue) * 100)) : 0;
+            const expensePct = b.expense > 0 ? Math.max(4, Math.round((b.expense / maxValue) * 100)) : 0;
+            const isSelected = selectedPeriod === b.ym;
+            return `
+              <button
+                type="button"
+                class="finance-chart-col ${isSelected ? 'is-selected' : ''}"
+                data-action="select-finance-period"
+                data-value="${escapeHtml(b.ym)}"
+                title="${escapeHtml(`${formatMonthYearLabel(b.ym)} · Entradas: ${formatBRL(b.income)} · Saídas: ${formatBRL(b.expense)}`)}"
+              >
+                <div class="finance-chart-bars">
+                  <div class="finance-bar is-income" style="height:${incomePct}%;"></div>
+                  <div class="finance-bar is-expense" style="height:${expensePct}%;"></div>
+                </div>
+                <span class="finance-chart-month">${escapeHtml(formatMonthShort(b.ym))}</span>
+                <div class="finance-chart-values">
+                  <span class="is-income">${escapeHtml(formatCompactBRL(b.income))}</span>
+                  <span class="is-expense">${escapeHtml(formatCompactBRL(b.expense))}</span>
+                </div>
+              </button>
+            `;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
 function renderFinanceView(canEdit = false) {
-  const totals = computeFinanceTotals(appState.financeTransactions);
+  const allTxs = appState.financeTransactions || [];
+  const periods = getFinancePeriods(allTxs);
+  if (ui.financePeriod !== 'todos' && !periods.includes(ui.financePeriod)) {
+    ui.financePeriod = 'todos';
+  }
+  const activePeriod = ui.financePeriod || 'todos';
+  const periodTxs =
+    activePeriod === 'todos'
+      ? allTxs
+      : allTxs.filter((t) => String(t.date || '').slice(0, 7) === activePeriod);
+
+  const totals = computeFinanceTotals(ui.financeSubTab === 'simulador' ? allTxs : periodTxs);
 
   const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
   const expenseCats = appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
-  const sorted = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const sorted = [...periodTxs].sort((a, b) => String(b.date).localeCompare(String(a.date)));
   const filtered =
     ui.financeFilter === 'todos' ? sorted : sorted.filter((t) => t.type === ui.financeFilter);
+
+  const periodBar =
+    periods.length > 0
+      ? `
+      <div class="finance-period-bar">
+        <div class="finance-period-select-wrap">
+          <label class="label" for="finance-period-select" style="margin:0; font-size:12px;">Período:</label>
+          <select id="finance-period-select" class="select finance-period-select" aria-label="Filtrar financeiro por mês e ano">
+            <option value="todos" ${activePeriod === 'todos' ? 'selected' : ''}>Todos os períodos</option>
+            ${periods
+              .map(
+                (ym) =>
+                  `<option value="${escapeHtml(ym)}" ${activePeriod === ym ? 'selected' : ''}>${escapeHtml(formatMonthYearLabel(ym))}</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+        ${
+          activePeriod !== 'todos'
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="select-finance-period" data-value="todos">Ver todos</button>`
+            : `<span style="font-size:12px; color:var(--text-muted);">${periodTxs.length} lançamento(s)</span>`
+        }
+      </div>
+    `
+      : '';
 
   const quickActionsBar = canEdit
     ? `
@@ -1618,14 +1856,16 @@ function renderFinanceView(canEdit = false) {
     </div>
 
     ${quickActionsBar}
+    ${periodBar}
     ${kpiStrip}
+    ${renderFinanceComparisonChart(allTxs, activePeriod)}
     ${subTabNav}
 
     <details class="collapsible" open>
       <summary>
         <div class="summary-left">
           <span class="summary-title">${icon('wallet', 16)} Lançamentos recentes</span>
-          <span class="summary-sub">${filtered.length} registro(s)</span>
+          <span class="summary-sub">${filtered.length} registro(s)${activePeriod !== 'todos' ? ` · ${escapeHtml(formatMonthYearLabel(activePeriod))}` : ''}</span>
         </div>
         <span class="summary-chevron">${icon('chevronDown', 18)}</span>
       </summary>
@@ -2200,6 +2440,17 @@ function renderVisitante() {
       </section>
     `;
 
+  const publicEmail = appState.church.publicEmail || 'ibve1962@gmail.com';
+  const welcomeLine =
+    appState.church.welcomeMessage ||
+    'Bem-vindo à família IBVE. Há espaço para você aqui na casa do Pai.';
+  const sermon = appState.church.sermonSummary || {
+    title: 'Aprofundando na Verdade',
+    verse: 'João 8:32',
+    note: 'Resumo semanal do culto de domingo em breve.',
+    url: '',
+  };
+
   return `
     <section class="video-banner ${ui.bannerPlaying ? 'is-playing' : ''} editorial-enter" aria-label="Banner em vídeo do culto festivo">
       ${
@@ -2223,7 +2474,7 @@ function renderVisitante() {
       }
       <div class="video-banner-scrim"></div>
       <div class="video-banner-content">
-        <span class="banner-year-theme">${escapeHtml(appState.church.yearTheme || '2026 Aprofundando na Verdade')}</span>
+        <span class="banner-year-theme">${escapeHtml(appState.church.yearTheme || '2026 — Aprofundando na Verdade')}</span>
         <div class="row-between" style="align-items:flex-end; gap:10px; flex-wrap:wrap;">
           <div class="banner-brand-row">
             <span class="banner-logo-slot">${getLogoMarkup(28)}</span>
@@ -2234,10 +2485,34 @@ function renderVisitante() {
             <span>${ui.bannerPlaying ? 'Pausar' : 'Reproduzir'}</span>
           </button>
         </div>
+        <p class="banner-welcome-line">${escapeHtml(welcomeLine)}</p>
       </div>
       <div class="video-progress-track" aria-hidden="true">
         <div class="video-progress-fill"></div>
       </div>
+    </section>
+
+    <section class="sermon-summary-card editorial-enter" aria-label="Resumo do culto">
+      <div class="sermon-summary-main">
+        <span class="sermon-summary-eyebrow">Resumo do culto</span>
+        <strong class="sermon-summary-title">${escapeHtml(sermon.title || 'Culto de domingo')}</strong>
+        <div class="sermon-summary-meta">
+          <span class="sermon-verse">${escapeHtml(sermon.verse || 'João 8:32')}</span>
+          <span aria-hidden="true">·</span>
+          <span>${escapeHtml(sermon.note || 'Resumo semanal em breve.')}</span>
+        </div>
+      </div>
+      ${
+        sermon.url
+          ? `<a href="${escapeHtml(sermon.url)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">
+              ${icon('bookOpen', 14)}
+              <span>Ler resumo</span>
+            </a>`
+          : `<button type="button" class="btn btn-outline btn-sm" data-action="go-tab" data-tab="atividades">
+              ${icon('calendar', 14)}
+              <span>Ver agenda</span>
+            </button>`
+      }
     </section>
 
     ${memberHubCard}
@@ -2263,8 +2538,12 @@ function renderVisitante() {
 
     <section class="visit-info-card editorial-enter" aria-label="Culto de domingo e endereço">
       <div class="visit-info-main">
-        <span class="visit-info-time">${icon('clock', 15)} ${escapeHtml(appState.church.serviceSchedule || 'Domingo às 18h30')}</span>
-        <span class="visit-info-address">${icon('mapPin', 14)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}</span>
+        <span class="visit-info-time">${icon('clock', 15)} ${escapeHtml(appState.church.serviceSchedule || 'Domingo, 18h30')}</span>
+        <span class="visit-info-address">${icon('mapPin', 14)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro')}</span>
+        <a href="mailto:${escapeHtml(publicEmail)}" class="footer-contact-link" style="font-size:12px;">
+          ${icon('mail', 13)}
+          <span>${escapeHtml(publicEmail)}</span>
+        </a>
       </div>
       <a
         href="${escapeHtml(appState.church.instagramUrl || 'https://www.instagram.com/ibvidaeesperanca/')}"
@@ -2272,12 +2551,48 @@ function renderVisitante() {
         rel="noopener noreferrer"
         class="footer-ig-link"
         style="font-size:12px;"
-        aria-label="Instagram oficial IB Vida e Esperança"
+        aria-label="Instagram oficial Igreja Batista Vida e Esperança (IBVE)"
       >
         ${icon('instagram', 15)}
         <span>@ibvidaeesperanca</span>
       </a>
     </section>
+
+    <details class="collapsible editorial-enter">
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('users', 16)} Corpo pastoral</span>
+          <span class="summary-sub">Pr. Presidente ${escapeHtml(PASTORAL_BODY.president.name)} e pastores</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body" style="padding-top:14px;">
+        ${renderPastoralBodyGrid()}
+      </div>
+    </details>
+  `;
+}
+
+function renderPastoralBodyGrid() {
+  const presidentHandleUrl = `https://www.instagram.com/${PASTORAL_BODY.president.handle.replace(/^@/, '')}/`;
+  return `
+    <div class="pastoral-grid">
+      <article class="pastoral-card" style="border-left:3px solid #1700B8;">
+        <span class="pastoral-role">${escapeHtml(PASTORAL_BODY.president.role)}</span>
+        <strong class="pastoral-name">${escapeHtml(PASTORAL_BODY.president.name)}</strong>
+        <a href="${escapeHtml(presidentHandleUrl)}" target="_blank" rel="noopener noreferrer" class="pastoral-handle">
+          ${escapeHtml(PASTORAL_BODY.president.handle)}
+        </a>
+      </article>
+      <article class="pastoral-card" style="border-left:3px solid #0EB81B;">
+        <span class="pastoral-role">Pastores · ${escapeHtml(PASTORAL_BODY.ordainedDate)}</span>
+        <div class="stack-sm" style="gap:4px;">
+          ${PASTORAL_BODY.pastors
+            .map((name) => `<span class="pastoral-name" style="font-size:13px; font-weight:500;">${escapeHtml(name)}</span>`)
+            .join('')}
+        </div>
+      </article>
+    </div>
   `;
 }
 
@@ -2414,6 +2729,97 @@ function renderLider() {
         }
       </div>
     </details>
+
+    ${(() => {
+      const cellPrayers = (appState.cellPrayerRequests || [])
+        .filter((p) => p.cellId === currentCell.id)
+        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+      const openCount = cellPrayers.filter((p) => p.status !== 'respondido').length;
+      const filteredPrayers =
+        ui.prayerFilter === 'todos'
+          ? cellPrayers
+          : cellPrayers.filter((p) => (p.status === 'respondido' ? 'respondido' : 'orando') === ui.prayerFilter);
+      return `
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('message', 16)} Pedidos de oração da célula</span>
+          <span class="summary-sub">${openCount} em oração · ${cellPrayers.length} no total</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <form id="form-prayer" class="form-grid" style="gap:10px;">
+          <div class="field">
+            <label class="label" for="prayer-author">Nome (opcional)</label>
+            <input class="input" id="prayer-author" name="author" maxlength="80" placeholder="Ex.: Família Silva" />
+          </div>
+          <div class="field field-full">
+            <label class="label" for="prayer-text">Pedido de oração</label>
+            <textarea class="textarea" id="prayer-text" name="text" rows="2" required maxlength="280" placeholder="Descreva brevemente o pedido para intercessão da célula..."></textarea>
+          </div>
+          <div class="field-full">
+            <button type="submit" class="btn btn-primary btn-sm">
+              ${icon('plus', 14)}
+              <span>Adicionar pedido</span>
+            </button>
+          </div>
+        </form>
+
+        <div class="segmented" role="tablist" aria-label="Filtrar pedidos de oração">
+          <button type="button" class="seg-btn ${ui.prayerFilter === 'todos' ? 'is-active' : ''}" data-action="filter-prayer" data-value="todos">Todos</button>
+          <button type="button" class="seg-btn ${ui.prayerFilter === 'orando' ? 'is-active' : ''}" data-action="filter-prayer" data-value="orando">Em oração</button>
+          <button type="button" class="seg-btn ${ui.prayerFilter === 'respondido' ? 'is-active' : ''}" data-action="filter-prayer" data-value="respondido">Respondidos</button>
+        </div>
+
+        ${
+          filteredPrayers.length > 0
+            ? `<div>
+                ${filteredPrayers
+                  .map((p) => {
+                    const isAnswered = p.status === 'respondido';
+                    const isConfirming = ui.confirmDelete?.type === 'prayer' && ui.confirmDelete?.id === p.id;
+                    return `
+                      <div class="prayer-item ${isAnswered ? 'is-answered' : ''}">
+                        <div class="prayer-main">
+                          <p class="prayer-text">${escapeHtml(p.text)}</p>
+                          <div class="prayer-meta">
+                            <span>${escapeHtml(p.author || 'Pedido da célula')}</span>
+                            <span aria-hidden="true">·</span>
+                            <span class="tabular">${escapeHtml(formatDateBR(p.date || p.createdAt))}</span>
+                          </div>
+                        </div>
+                        <div class="prayer-actions">
+                          <button
+                            type="button"
+                            class="prayer-status-btn ${isAnswered ? 'is-answered' : ''}"
+                            data-action="toggle-prayer-status"
+                            data-id="${escapeHtml(p.id)}"
+                            title="${isAnswered ? 'Marcar como em oração' : 'Marcar como respondido'}"
+                          >
+                            ${icon(isAnswered ? 'check' : 'clock', 12)}
+                            <span>${isAnswered ? 'Respondido' : 'Em oração'}</span>
+                          </button>
+                          ${
+                            isConfirming
+                              ? `<button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Sim</button>
+                                 <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>`
+                              : `<button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="prayer" data-id="${escapeHtml(p.id)}" aria-label="Excluir pedido de oração">
+                                  ${icon('trash', 14)}
+                                 </button>`
+                          }
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>`
+            : `<div class="empty-state">${icon('message', 22)}<span>Nenhum pedido neste filtro.</span></div>`
+        }
+      </div>
+    </details>
+      `;
+    })()}
   `;
 }
 
@@ -2947,6 +3353,19 @@ function renderLeadershipManagement() {
         </div>
       </div>
     </div>
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('users', 16)} Corpo pastoral da IBVE</span>
+          <span class="summary-sub">Pr. Presidente ${escapeHtml(PASTORAL_BODY.president.name)} · ${escapeHtml(PASTORAL_BODY.ordainedDate)}</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body" style="padding-top:14px;">
+        ${renderPastoralBodyGrid()}
+      </div>
+    </details>
 
     <details class="collapsible" open>
       <summary>
@@ -3572,6 +3991,20 @@ function renderModal() {
             </div>
 
             ${
+              ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
+                ? (() => {
+                    const activePrayers = (appState.cellPrayerRequests || []).filter(
+                      (p) => p.cellId === cell.id && p.status !== 'respondido'
+                    ).length;
+                    return `<div class="row-wrap" style="gap:6px; align-items:center; font-size:12px; color:var(--text-secondary);">
+                      ${icon('message', 13)}
+                      <span><strong>${activePrayers}</strong> pedido(s) de oração em andamento</span>
+                    </div>`;
+                  })()
+                : ''
+            }
+
+            ${
               meetings.length > 0 && ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
                 ? `<div class="stack-sm" style="padding-top:8px; border-top:1px solid var(--border-hairline);">
                     <span class="filter-popover-label">Histórico recente</span>
@@ -3831,7 +4264,7 @@ function renderLoginGate() {
       </div>
 
       <p class="auth-gate-footer">
-        ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}
+        ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro')} · ${escapeHtml(appState.church.publicEmail || 'ibve1962@gmail.com')}
       </p>
     </div>
   `;
@@ -3971,21 +4404,36 @@ function renderApp() {
       <footer class="app-footer">
         <div class="footer-inner">
           <div class="footer-top">
-            <span>${escapeHtml(appState.church.name)} · ${escapeHtml(appState.church.yearTheme || '2026 Aprofundando na Verdade')}</span>
-            <span>${escapeHtml(isGuest ? 'Modo visitante' : syncStatus.label)}</span>
+            <span>${escapeHtml(appState.church.name)} · ${escapeHtml(appState.church.yearTheme || '2026 — Aprofundando na Verdade')}</span>
+            <span class="row-wrap" style="gap:8px; align-items:center;">
+              ${
+                !isGuest && getOfflineQueueCount() > 0
+                  ? `<button type="button" class="sync-queue-chip" data-action="flush-offline-queue" title="Enviar alterações salvas sem internet">
+                      ${icon('refresh', 11)}
+                      <span>${getOfflineQueueCount()} pendente(s) · Enviar</span>
+                    </button>`
+                  : ''
+              }
+              <span>${escapeHtml(isGuest ? 'Modo visitante' : syncStatus.label)}</span>
+            </span>
           </div>
           <div class="footer-church-row">
             <div class="footer-meta-group">
-              <span>${icon('mapPin', 13)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 - Bangu, Rio de Janeiro - RJ')}</span>
+              <span>${icon('mapPin', 13)} ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro')}</span>
               <span aria-hidden="true">·</span>
-              <span>Pr. Presidente: <strong>${escapeHtml(appState.church.pastorHandle || '@robertob.barreto')}</strong></span>
+              <a href="mailto:${escapeHtml(appState.church.publicEmail || 'ibve1962@gmail.com')}" class="footer-contact-link">
+                ${icon('mail', 13)}
+                <span>${escapeHtml(appState.church.publicEmail || 'ibve1962@gmail.com')}</span>
+              </a>
+              <span aria-hidden="true">·</span>
+              <span>Pr. Presidente: <strong>${escapeHtml(appState.church.pastorName || 'Roberto Barreto')}</strong> (${escapeHtml(appState.church.pastorHandle || '@robertob.barreto')})</span>
             </div>
             <a
               href="${escapeHtml(appState.church.instagramUrl || 'https://www.instagram.com/ibvidaeesperanca/')}"
               target="_blank"
               rel="noopener noreferrer"
               class="footer-ig-link"
-              aria-label="Instagram oficial IB Vida e Esperança"
+              aria-label="Instagram oficial Igreja Batista Vida e Esperança (IBVE)"
             >
               ${icon('instagram', 14)}
               <span>@ibvidaeesperanca</span>
@@ -4459,6 +4907,12 @@ async function handleClick(event) {
       persist({ ...appState, cells });
       if (ui.authUser && updatedCell) notifyRemoteResult(await upsertCelula(updatedCell));
       showToast('Encontro removido do histórico.', 'success');
+    } else if (pending.type === 'prayer') {
+      persist({
+        ...appState,
+        cellPrayerRequests: (appState.cellPrayerRequests || []).filter((p) => p.id !== pending.id),
+      });
+      showToast('Pedido de oração removido.', 'success');
     } else if (pending.type === 'reset') {
       appState = resetToSeed();
       ui.leaderCellId = appState.cells[0]?.id || '';
@@ -4466,6 +4920,49 @@ async function handleClick(event) {
       showToast('Dados iniciais restaurados.', 'success');
     }
 
+    renderApp();
+    return;
+  }
+
+  if (action === 'flush-offline-queue') {
+    if (!ui.authUser) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      showToast('Sem conexão com a internet no momento.', 'error');
+      return;
+    }
+    const res = await flushOfflineQueue();
+    if (res.flushed > 0) {
+      showToast(`${res.flushed} alteração(ões) pendente(s) enviada(s) ao Supabase.`, 'success');
+      await syncFromSupabase(true);
+    } else if (res.remaining > 0) {
+      showToast(`Ainda restam ${res.remaining} alteração(ões) pendente(s).`, 'error');
+    } else {
+      showToast('Nenhuma alteração pendente.', 'success');
+    }
+    renderApp();
+    return;
+  }
+
+  if (action === 'select-finance-period') {
+    const val = String(target.dataset.value || 'todos');
+    ui.financePeriod = val !== 'todos' && ui.financePeriod === val ? 'todos' : val;
+    renderApp();
+    return;
+  }
+
+  if (action === 'filter-prayer') {
+    ui.prayerFilter = String(target.dataset.value || 'todos');
+    renderApp();
+    return;
+  }
+
+  if (action === 'toggle-prayer-status') {
+    const id = String(target.dataset.id || '');
+    const list = (appState.cellPrayerRequests || []).map((p) =>
+      p.id === id ? { ...p, status: p.status === 'respondido' ? 'orando' : 'respondido' } : p
+    );
+    persist({ ...appState, cellPrayerRequests: list });
+    showToast('Status do pedido atualizado.', 'success');
     renderApp();
     return;
   }
@@ -4661,6 +5158,12 @@ async function handleChange(event) {
 
   if (el.id === 'scenario-select') {
     ui.selectedScenarioId = el.value;
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'finance-period-select') {
+    ui.financePeriod = el.value || 'todos';
     renderApp();
     return;
   }
@@ -5491,6 +5994,30 @@ async function handleSubmit(event) {
     }
     closeModal();
     renderApp();
+    return;
+  }
+
+  if (form.id === 'form-prayer') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const text = String(data.get('text') || '').trim();
+    const author = String(data.get('author') || '').trim();
+    if (!text || !ui.leaderCellId) return;
+    const newPrayer = {
+      id: generateId('or'),
+      cellId: ui.leaderCellId,
+      author: author || 'Pedido da célula',
+      text,
+      date: todayIso(),
+      status: 'orando',
+    };
+    persist({
+      ...appState,
+      cellPrayerRequests: [newPrayer, ...(appState.cellPrayerRequests || [])],
+    });
+    showToast('Pedido de oração adicionado.', 'success');
+    renderApp();
+    return;
   }
 }
 
@@ -5580,6 +6107,26 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     e.target.click();
   }
+});
+
+window.addEventListener('online', async () => {
+  if (!ui.authUser) {
+    renderApp();
+    return;
+  }
+  const pending = getOfflineQueueCount();
+  if (pending > 0) {
+    const res = await flushOfflineQueue();
+    if (res.flushed > 0) {
+      showToast(`Conexão restabelecida: ${res.flushed} alteração(ões) enviada(s).`, 'success');
+    }
+  }
+  await syncFromSupabase(true);
+  renderApp();
+});
+
+window.addEventListener('offline', () => {
+  renderApp();
 });
 
 renderApp();

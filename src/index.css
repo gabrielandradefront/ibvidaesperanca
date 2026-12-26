@@ -1892,11 +1892,14 @@ body[data-density="editorial"] .video-banner.is-playing .video-banner-media-sim 
 
 .video-banner-title {
   font-family: var(--font-display);
-  font-size: clamp(1.25rem, 2.8vw, 2rem);
+  font-size: clamp(1.1rem, 2.5vw, 1.75rem);
   font-weight: 700;
   line-height: 1.15;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
   color: #FFFFFF;
   text-wrap: balance;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.38);
 }
 
 .video-banner-controls {
@@ -3308,6 +3311,465 @@ body[data-density="editorial"] .video-banner.is-playing .video-progress-fill {
   color: #1700B8;
   text-decoration: underline;
 }
+
+/* Fila de sincronização offline automática (discreta) */
+.sync-queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(23, 0, 184, 0.28);
+  background: rgba(23, 0, 184, 0.06);
+  color: #1700B8;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sync-queue-chip:hover {
+  background: rgba(23, 0, 184, 0.12);
+}
+
+/* Financeiro — filtro por mês/ano e gráfico Entradas vs Saídas */
+.finance-period-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.finance-period-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.finance-period-select {
+  min-height: 36px;
+  padding: 4px 10px;
+  font-size: 13px;
+  width: auto;
+  min-width: 170px;
+}
+
+.finance-chart-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-card);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.finance-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.finance-chart-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.finance-chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.finance-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.finance-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.finance-legend-dot.is-income { background: #0EB81B; }
+.finance-legend-dot.is-expense { background: #B81400; }
+
+.finance-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: 10px;
+  align-items: end;
+  padding-top: 6px;
+}
+
+.finance-chart-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 4px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+}
+
+.finance-chart-col:hover {
+  background: var(--bg-subtle);
+}
+
+.finance-chart-col.is-selected {
+  border-color: rgba(23, 0, 184, 0.28);
+  background: rgba(23, 0, 184, 0.04);
+}
+
+.finance-chart-bars {
+  width: 100%;
+  height: 112px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  padding: 0 4px;
+}
+
+.finance-bar {
+  width: 18px;
+  max-width: 34%;
+  min-height: 2px;
+  border-radius: 4px 4px 0 0;
+  transition: height var(--motion-duration) var(--ease-editorial);
+}
+
+.finance-bar.is-income { background: #0EB81B; }
+.finance-bar.is-expense { background: #B81400; }
+
+.finance-chart-month {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.finance-chart-values {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.finance-chart-values .is-income { color: #0A8F14; }
+.finance-chart-values .is-expense { color: #B81400; }
+
+/* Pedidos de oração da célula (Minha Célula) */
+.prayer-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.prayer-item:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.prayer-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.prayer-text {
+  font-size: 13px;
+  color: var(--text-primary);
+  line-height: 1.45;
+  margin: 0;
+}
+
+.prayer-item.is-answered .prayer-text {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.prayer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.prayer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.prayer-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.prayer-status-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.prayer-status-btn.is-answered {
+  border-color: rgba(14, 184, 27, 0.35);
+  background: #F0FDF4;
+  color: #14532D;
+}
+
+/* Identidade institucional, resumo do culto, corpo pastoral e frentes IBVE */
+.banner-welcome-line {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.92);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.42);
+  max-width: 52ch;
+}
+
+.sermon-summary-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 4px solid #1700B8;
+  border-radius: var(--radius-card);
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sermon-summary-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.sermon-summary-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #1700B8;
+}
+
+.sermon-summary-title {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.sermon-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sermon-verse {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pastoral-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.pastoral-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pastoral-role {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.pastoral-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pastoral-handle {
+  font-size: 12px;
+  color: #1700B8;
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.pastoral-handle:hover {
+  text-decoration: underline;
+}
+
+.highlights-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.highlight-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.highlight-cover {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: #0F172A;
+}
+
+.highlight-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.highlight-cover-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top,
+    rgba(9, 13, 24, 0.82) 0%,
+    rgba(9, 13, 24, 0.25) 45%,
+    rgba(9, 13, 24, 0) 75%
+  );
+  display: flex;
+  align-items: flex-end;
+  padding: 10px 12px;
+}
+
+.highlight-cover-label {
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #FFFFFF;
+}
+
+.highlight-body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.highlight-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.highlight-detail {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  margin: 0;
+}
+
+.media-frame-scrim {
+  position: relative;
+}
+
+.media-frame-caption {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top,
+    rgba(9, 13, 24, 0.72) 0%,
+    rgba(9, 13, 24, 0) 55%
+  );
+  display: flex;
+  align-items: flex-end;
+  padding: 6px 8px;
+  pointer-events: none;
+}
+
+.media-frame-caption span {
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: #FFFFFF;
+}
+
+.footer-contact-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.footer-contact-link:hover {
+  color: #1700B8;
+  text-decoration: underline;
+}
+
 
 
 

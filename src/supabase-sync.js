@@ -53,9 +53,199 @@ let cachedClient = null;
 let lastSyncInfo = {
   connected: false,
   authenticated: false,
+  offline: false,
   lastSyncedAt: null,
   lastError: null,
 };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const OFFLINE_QUEUE_KEY = 'ibve_offline_queue_v1';
+
+function readOfflineQueue() {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_QUEUE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineQueue(queue) {
+  try {
+    window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getOfflineQueueCount() {
+  return readOfflineQueue().length;
+}
+
+export function clearOfflineQueue() {
+  writeOfflineQueue([]);
+}
+
+function enqueueOfflineWrite(meta) {
+  if (!meta || !meta.table || !meta.action) return;
+  const queue = readOfflineQueue();
+  const recordKey = meta.key ? `${meta.table}:${String(meta.key).toLowerCase()}` : null;
+
+  let next = queue;
+  if (recordKey) {
+    const prevIdx = queue.findIndex((item) => item.recordKey === recordKey);
+    if (meta.action === 'delete') {
+      const prev = prevIdx >= 0 ? queue[prevIdx] : null;
+      next = queue.filter((item) => item.recordKey !== recordKey);
+      if (prev && prev.action === 'insert') {
+        writeOfflineQueue(next);
+        return;
+      }
+    } else if (prevIdx >= 0) {
+      next = queue.filter((item) => item.recordKey !== recordKey);
+    }
+  }
+
+  next.push({
+    recordKey,
+    table: meta.table,
+    action: meta.action,
+    payload: meta.payload ?? null,
+    matchColumn: meta.matchColumn ?? null,
+    matchValue: meta.matchValue ?? null,
+    options: meta.options ?? null,
+    createdAt: new Date().toISOString(),
+  });
+  writeOfflineQueue(next);
+}
+
+function executeQueuedOperation(client, item) {
+  const ref = client.from(item.table);
+  if (item.action === 'upsert') {
+    return item.options ? ref.upsert(item.payload, item.options) : ref.upsert(item.payload);
+  }
+  if (item.action === 'insert') {
+    return ref.insert(item.payload);
+  }
+  if (item.action === 'update') {
+    return ref.update(item.payload).eq(item.matchColumn, item.matchValue);
+  }
+  if (item.action === 'delete') {
+    return ref.delete().eq(item.matchColumn, item.matchValue);
+  }
+  return Promise.resolve({ error: { message: `Operação inválida na fila: ${item.action}` } });
+}
+
+export async function flushOfflineQueue() {
+  const queue = readOfflineQueue();
+  if (queue.length === 0) {
+    return { ok: true, flushed: 0, remaining: 0, errors: [] };
+  }
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, flushed: 0, remaining: queue.length, errors: ['Offline.'] };
+  }
+
+  let flushed = 0;
+  const remaining = [];
+  const errors = [];
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const item = queue[i];
+    try {
+      const res = await executeQueuedOperation(client, item);
+      if (res?.error) {
+        if (isNetworkError(res.error.message)) {
+          remaining.push(...queue.slice(i));
+          lastSyncInfo = { ...lastSyncInfo, offline: true, lastError: res.error.message };
+          break;
+        }
+        // Erro de validação / RLS: não bloqueia o restante da fila
+        errors.push(`${item.table}: ${res.error.message}`);
+      } else {
+        flushed += 1;
+      }
+    } catch (err) {
+      if (isNetworkError(err)) {
+        remaining.push(...queue.slice(i));
+        lastSyncInfo = {
+          ...lastSyncInfo,
+          offline: true,
+          lastError: err instanceof Error ? err.message : 'Sem conexão.',
+        };
+        break;
+      }
+      errors.push(`${item.table}: ${err instanceof Error ? err.message : 'erro'}`);
+    }
+  }
+
+  writeOfflineQueue(remaining);
+  if (remaining.length === 0 && errors.length === 0) {
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+  }
+  return {
+    ok: remaining.length === 0 && errors.length === 0,
+    flushed,
+    remaining: remaining.length,
+    errors,
+  };
+}
+
+function isNetworkError(errOrMsg) {
+  const msg = String(errOrMsg instanceof Error ? errOrMsg.message : errOrMsg || '').toLowerCase();
+  return (
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('network request failed') ||
+    msg.includes('fetch failed') ||
+    msg.includes('offline')
+  );
+}
+
+async function safeWrite(label, run, queueMeta = null) {
+  const client = await getSupabaseClient();
+  if (!client) {
+    if (queueMeta) enqueueOfflineWrite(queueMeta);
+    lastSyncInfo = { ...lastSyncInfo, offline: true, lastError: 'Cliente Supabase indisponível.' };
+    return { ok: false, offline: true, queued: Boolean(queueMeta), error: 'Offline (na fila de sincronização).' };
+  }
+  try {
+    const res = await run(client);
+    const error = res?.error;
+    if (error) {
+      const offline = isNetworkError(error.message);
+      if (offline && queueMeta) enqueueOfflineWrite(queueMeta);
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: `${label}: ${error.message}` };
+      return {
+        ok: false,
+        offline,
+        queued: offline && Boolean(queueMeta),
+        error: offline ? 'Offline (na fila de sincronização).' : error.message,
+      };
+    }
+    lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: null };
+    return { ok: true };
+  } catch (err) {
+    const offline = isNetworkError(err);
+    if (offline && queueMeta) enqueueOfflineWrite(queueMeta);
+    const message = err instanceof Error ? err.message : `Erro em ${label}.`;
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: `${label}: ${message}` };
+    return {
+      ok: false,
+      offline,
+      queued: offline && Boolean(queueMeta),
+      error: offline ? 'Offline (na fila de sincronização).' : message,
+    };
+  }
+}
 
 export function isSupabaseConfigured() {
   return Boolean(SUPABASE_CONFIG.url && SUPABASE_CONFIG.anonKey);
@@ -108,6 +298,15 @@ export function getSyncStatus() {
     };
   }
   if (lastSyncInfo.authenticated) {
+    if (lastSyncInfo.offline) {
+      return {
+        mode: 'offline',
+        label: 'Offline (cache local ativo)',
+        description: lastSyncInfo.lastError
+          ? `Sem conexão com o Supabase (${lastSyncInfo.lastError}). Alterações salvas no cache local.`
+          : 'Sem conexão no momento. Alterações salvas no cache local.',
+      };
+    }
     return {
       mode: 'online',
       label: 'Conectado ao Supabase (Auth + RLS)',
@@ -289,6 +488,15 @@ export async function getCurrentSupabaseSession() {
     const authUser = data.session.user;
     const profileRes = await fetchAccessProfile(client, authUser);
     if (!profileRes.ok) {
+      if (!profileRes.notFound && isNetworkError(profileRes.error)) {
+        lastSyncInfo = { ...lastSyncInfo, offline: true, lastError: profileRes.error };
+        return {
+          ok: false,
+          offline: true,
+          user: null,
+          error: 'Sem conexão para validar o perfil agora. Tente novamente quando voltar à rede.',
+        };
+      }
       await client.auth.signOut();
       lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: profileRes.error };
       return {
@@ -579,8 +787,8 @@ export async function loadRemoteSnapshot(scope = {}) {
     if (solicitacoes) patch.membershipRequests = solicitacoes;
   }
 
-  // perfis_acesso (somente desenvolvedor)
-  if (level >= getRoleLevel('desenvolvedor')) {
+  // perfis_acesso (pastor e desenvolvedor — necessário para gestão de supervisores sob RLS)
+  if (level >= getRoleLevel('pastor')) {
     const perfis = await safeQuery(
       'perfis_acesso',
       client.from('perfis_acesso').select('*'),
@@ -589,13 +797,18 @@ export async function loadRemoteSnapshot(scope = {}) {
     if (perfis) patch.emailPermissions = perfis.filter(Boolean);
   }
 
+  const allFailedNetwork = errors.length > 0 && Object.keys(patch).length === 0 && errors.every(isNetworkError);
   lastSyncInfo = {
     ...lastSyncInfo,
-    lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    offline: allFailedNetwork,
+    lastSyncedAt:
+      Object.keys(patch).length > 0
+        ? new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+        : lastSyncInfo.lastSyncedAt,
     lastError: errors.length > 0 ? errors[0] : null,
   };
 
-  return { ok: errors.length === 0 || Object.keys(patch).length > 0, patch, errors };
+  return { ok: errors.length === 0 || Object.keys(patch).length > 0, offline: allFailedNetwork, patch, errors };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -603,66 +816,74 @@ export async function loadRemoteSnapshot(scope = {}) {
 /* -------------------------------------------------------------------------- */
 
 export async function upsertPerfilAcesso(perfil) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline (salvo apenas no cache local).' };
   const role_base = normalizeRoleId(perfil.baseRole ?? perfil.role_base);
   const rawSector = perfil.sector ?? perfil.setor_designado;
   if (role_base === 'supervisor' && !SECTORS.includes(rawSector)) {
     return { ok: false, error: 'Setor designado obrigatório para Supervisor (Azul, Verde ou Vermelho).' };
   }
+  const email = String(perfil.email || '').trim().toLowerCase();
   const payload = {
-    id: perfil.id,
-    email: String(perfil.email || '').trim().toLowerCase(),
+    email,
     role_base,
     setor_designado: role_base === 'supervisor' ? rawSector : null,
     ativo: perfil.ativo !== false,
   };
-  const { error } = await client.from('perfis_acesso').upsert(payload, { onConflict: 'email' });
-  return error ? { ok: false, error: error.message } : { ok: true };
+  if (perfil.id && UUID_RE.test(String(perfil.id))) {
+    payload.id = perfil.id;
+  }
+  return safeWrite(
+    'perfis_acesso',
+    (client) => client.from('perfis_acesso').upsert(payload, { onConflict: 'email' }),
+    { table: 'perfis_acesso', action: 'upsert', payload, options: { onConflict: 'email' }, key: email }
+  );
 }
 
 export async function deletePerfilAcesso(idOrEmail) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const isEmail = String(idOrEmail || '').includes('@');
-  const { error } = isEmail
-    ? await client.from('perfis_acesso').delete().eq('email', String(idOrEmail).toLowerCase())
-    : await client.from('perfis_acesso').delete().eq('id', idOrEmail);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  const matchColumn = isEmail ? 'email' : 'id';
+  const matchValue = isEmail ? String(idOrEmail).toLowerCase() : idOrEmail;
+  return safeWrite(
+    'perfis_acesso',
+    (client) => client.from('perfis_acesso').delete().eq(matchColumn, matchValue),
+    { table: 'perfis_acesso', action: 'delete', matchColumn, matchValue, key: matchValue }
+  );
 }
 
 export async function upsertCelula(cell) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const [row] = mapCellsForRemote([cell]);
-  const { error } = await client.from('celulas').upsert(row);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'celulas',
+    (client) => client.from('celulas').upsert(row),
+    { table: 'celulas', action: 'upsert', payload: row, key: row.id }
+  );
 }
 
 export async function deleteCelula(id) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('celulas').delete().eq('id', id);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'celulas',
+    (client) => client.from('celulas').delete().eq('id', id),
+    { table: 'celulas', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+  );
 }
 
 export async function upsertAtividade(act) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('atividades').upsert(mapAtividadeToRemote(act));
-  return error ? { ok: false, error: error.message } : { ok: true };
+  const payload = mapAtividadeToRemote(act);
+  return safeWrite(
+    'atividades',
+    (client) => client.from('atividades').upsert(payload),
+    { table: 'atividades', action: 'upsert', payload, key: payload.id }
+  );
 }
 
 export async function deleteAtividade(id) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('atividades').delete().eq('id', id);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'atividades',
+    (client) => client.from('atividades').delete().eq('id', id),
+    { table: 'atividades', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+  );
 }
 
 export async function upsertInspireAula(aula) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const payload = {
     id: aula.id,
     titulo: aula.title,
@@ -671,20 +892,22 @@ export async function upsertInspireAula(aula) {
     capa_url: aula.coverUrl || '',
     ordem: Number(aula.ordem || 0),
   };
-  const { error } = await client.from('inspire_school_aulas').upsert(payload);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'inspire_school_aulas',
+    (client) => client.from('inspire_school_aulas').upsert(payload),
+    { table: 'inspire_school_aulas', action: 'upsert', payload, key: payload.id }
+  );
 }
 
 export async function deleteInspireAula(id) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('inspire_school_aulas').delete().eq('id', id);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'inspire_school_aulas',
+    (client) => client.from('inspire_school_aulas').delete().eq('id', id),
+    { table: 'inspire_school_aulas', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+  );
 }
 
 export async function insertSolicitacaoMembro(req) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const payload = {
     id: req.id,
     nome_completo: req.fullName,
@@ -696,78 +919,86 @@ export async function insertSolicitacaoMembro(req) {
     observacoes: req.notes || null,
     status: req.status || 'pendente',
   };
-  const { error } = await client.from('solicitacoes_membro').insert(payload);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'solicitacoes_membro',
+    (client) => client.from('solicitacoes_membro').insert(payload),
+    { table: 'solicitacoes_membro', action: 'insert', payload, key: payload.id }
+  );
 }
 
 export async function updateSolicitacaoMembro(id, patch) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const payload = {
     status: patch.status,
     parecer: patch.decisionNote || '',
   };
-  const { error } = await client.from('solicitacoes_membro').update(payload).eq('id', id);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'solicitacoes_membro',
+    (client) => client.from('solicitacoes_membro').update(payload).eq('id', id),
+    { table: 'solicitacoes_membro', action: 'update', payload, matchColumn: 'id', matchValue: id, key: id }
+  );
 }
 
 export async function insertFonteRenda(nome) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('fontes_renda').insert({ nome });
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'fontes_renda',
+    (client) => client.from('fontes_renda').insert({ nome }),
+    { table: 'fontes_renda', action: 'insert', payload: { nome }, key: nome }
+  );
 }
 
 export async function deleteFonteRenda(nome) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('fontes_renda').delete().eq('nome', nome);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'fontes_renda',
+    (client) => client.from('fontes_renda').delete().eq('nome', nome),
+    { table: 'fontes_renda', action: 'delete', matchColumn: 'nome', matchValue: nome, key: nome }
+  );
 }
 
 export async function insertCategoriaGasto(nome) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('categorias_gasto').insert({ nome });
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'categorias_gasto',
+    (client) => client.from('categorias_gasto').insert({ nome }),
+    { table: 'categorias_gasto', action: 'insert', payload: { nome }, key: nome }
+  );
 }
 
 export async function deleteCategoriaGasto(nome) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('categorias_gasto').delete().eq('nome', nome);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'categorias_gasto',
+    (client) => client.from('categorias_gasto').delete().eq('nome', nome),
+    { table: 'categorias_gasto', action: 'delete', matchColumn: 'nome', matchValue: nome, key: nome }
+  );
 }
 
 export async function upsertLancamentoFinanceiro(tx) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const payload = {
     id: tx.id,
     tipo: tx.type,
     data: tx.date,
     categoria: tx.category,
-    forma_pagamento: tx.type === 'entrada' ? tx.paymentMethod || null : tx.paymentMethod || null,
+    forma_pagamento: tx.paymentMethod || null,
     natureza_gasto: tx.type === 'saida' ? tx.costType || 'flexivel' : null,
     descricao: tx.description,
     valor: Number(tx.amount || 0),
     nota_fiscal_path: tx.receipt?.storagePath || null,
     nota_fiscal_nome: tx.receipt?.fileName || null,
   };
-  const { error } = await client.from('lancamentos_financeiros').upsert(payload);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'lancamentos_financeiros',
+    (client) => client.from('lancamentos_financeiros').upsert(payload),
+    { table: 'lancamentos_financeiros', action: 'upsert', payload, key: payload.id }
+  );
 }
 
 export async function deleteLancamentoFinanceiro(id) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('lancamentos_financeiros').delete().eq('id', id);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'lancamentos_financeiros',
+    (client) => client.from('lancamentos_financeiros').delete().eq('id', id),
+    { table: 'lancamentos_financeiros', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+  );
 }
 
 export async function upsertSimulacaoFinanceira(scen) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const payload = {
     id: scen.id,
     nome: scen.name,
@@ -777,20 +1008,22 @@ export async function upsertSimulacaoFinanceira(scen) {
     gastos_fixos: Number(scen.fixedExpenses || 0),
     gastos_flexiveis: Number(scen.flexibleExpenses || 0),
   };
-  const { error } = await client.from('simulacoes_financeiras').upsert(payload);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'simulacoes_financeiras',
+    (client) => client.from('simulacoes_financeiras').upsert(payload),
+    { table: 'simulacoes_financeiras', action: 'upsert', payload, key: payload.id }
+  );
 }
 
 export async function deleteSimulacaoFinanceira(id) {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
-  const { error } = await client.from('simulacoes_financeiras').delete().eq('id', id);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'simulacoes_financeiras',
+    (client) => client.from('simulacoes_financeiras').delete().eq('id', id),
+    { table: 'simulacoes_financeiras', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+  );
 }
 
 export async function saveConfigSistema(church, inspireYoutubeUrl = '') {
-  const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
   const payload = {
     id: 'principal',
     chave_pix: church.pixKey,
@@ -801,8 +1034,11 @@ export async function saveConfigSistema(church, inspireYoutubeUrl = '') {
     banner_video_url: church.bannerVideoUrl || '',
     inspire_youtube_url: inspireYoutubeUrl || '',
   };
-  const { error } = await client.from('config_sistema').upsert(payload);
-  return error ? { ok: false, error: error.message } : { ok: true };
+  return safeWrite(
+    'config_sistema',
+    (client) => client.from('config_sistema').upsert(payload),
+    { table: 'config_sistema', action: 'upsert', payload, key: 'principal' }
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -818,22 +1054,27 @@ export async function saveConfigSistema(church, inspireYoutubeUrl = '') {
  */
 export async function uploadNotaFiscalPdf(pdfBlob, year, lancamentoId) {
   const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
+  if (!client) return { ok: false, offline: true, error: 'Offline.' };
   const safeYear = String(year || new Date().getFullYear()).replace(/\D/g, '').slice(0, 4) || String(new Date().getFullYear());
   const safeId = String(lancamentoId || 'sem-id').replace(/[^a-zA-Z0-9_-]/g, '');
   const storagePath = `${safeYear}/${safeId}.pdf`;
 
-  const { error } = await client.storage
-    .from(STORAGE_BUCKETS.RECEIPTS_PRIVATE)
-    .upload(storagePath, pdfBlob, {
-      contentType: 'application/pdf',
-      upsert: true,
-    });
+  try {
+    const { error } = await client.storage
+      .from(STORAGE_BUCKETS.RECEIPTS_PRIVATE)
+      .upload(storagePath, pdfBlob, {
+        contentType: 'application/pdf',
+        upsert: true,
+      });
 
-  if (error) {
-    return { ok: false, error: error.message };
+    if (error) {
+      return { ok: false, offline: isNetworkError(error.message), error: error.message };
+    }
+    return { ok: true, storagePath, bucket: STORAGE_BUCKETS.RECEIPTS_PRIVATE };
+  } catch (err) {
+    const offline = isNetworkError(err);
+    return { ok: false, offline, error: err instanceof Error ? err.message : 'Erro ao enviar PDF.' };
   }
-  return { ok: true, storagePath, bucket: STORAGE_BUCKETS.RECEIPTS_PRIVATE };
 }
 
 /**
@@ -843,14 +1084,26 @@ export async function uploadNotaFiscalPdf(pdfBlob, year, lancamentoId) {
  */
 export async function getNotaFiscalSignedUrl(storagePath, expiresInSeconds = 300) {
   const client = await getSupabaseClient();
-  if (!client || !storagePath) return { ok: false, error: 'Offline.' };
-  const { data, error } = await client.storage
-    .from(STORAGE_BUCKETS.RECEIPTS_PRIVATE)
-    .createSignedUrl(storagePath, expiresInSeconds);
-  if (error || !data?.signedUrl) {
-    return { ok: false, error: error?.message || 'Não foi possível gerar link assinado.' };
+  if (!client || !storagePath) return { ok: false, offline: !client, error: 'Offline.' };
+  try {
+    const { data, error } = await client.storage
+      .from(STORAGE_BUCKETS.RECEIPTS_PRIVATE)
+      .createSignedUrl(storagePath, expiresInSeconds);
+    if (error || !data?.signedUrl) {
+      return {
+        ok: false,
+        offline: isNetworkError(error?.message),
+        error: error?.message || 'Não foi possível gerar link assinado.',
+      };
+    }
+    return { ok: true, signedUrl: data.signedUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      offline: isNetworkError(err),
+      error: err instanceof Error ? err.message : 'Erro ao abrir comprovante.',
+    };
   }
-  return { ok: true, signedUrl: data.signedUrl };
 }
 
 /**
@@ -866,7 +1119,7 @@ export async function uploadMidiaIbve(file, folder, fileName, activeBaseRole) {
     return { ok: false, error: 'Upload em midias-ibve permitido apenas para o perfil Desenvolvedor.' };
   }
   const client = await getSupabaseClient();
-  if (!client) return { ok: false, error: 'Offline.' };
+  if (!client) return { ok: false, offline: true, error: 'Offline.' };
 
   const safeFolder = ['logos', 'banners', 'capas'].includes(folder) ? folder : 'capas';
   const safeName = String(fileName || `midia-${Date.now()}`)
@@ -874,22 +1127,30 @@ export async function uploadMidiaIbve(file, folder, fileName, activeBaseRole) {
     .replace(/^-+|-+$/g, '');
   const storagePath = `${safeFolder}/${safeName}`;
 
-  const { error } = await client.storage
-    .from(STORAGE_BUCKETS.MEDIA_PUBLIC)
-    .upload(storagePath, file, {
-      contentType: file.type || undefined,
-      upsert: true,
-    });
+  try {
+    const { error } = await client.storage
+      .from(STORAGE_BUCKETS.MEDIA_PUBLIC)
+      .upload(storagePath, file, {
+        contentType: file.type || undefined,
+        upsert: true,
+      });
 
-  if (error) {
-    return { ok: false, error: error.message };
+    if (error) {
+      return { ok: false, offline: isNetworkError(error.message), error: error.message };
+    }
+
+    const { data } = client.storage.from(STORAGE_BUCKETS.MEDIA_PUBLIC).getPublicUrl(storagePath);
+    return {
+      ok: true,
+      storagePath,
+      publicUrl: data?.publicUrl || '',
+      bucket: STORAGE_BUCKETS.MEDIA_PUBLIC,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      offline: isNetworkError(err),
+      error: err instanceof Error ? err.message : 'Erro ao enviar mídia.',
+    };
   }
-
-  const { data } = client.storage.from(STORAGE_BUCKETS.MEDIA_PUBLIC).getPublicUrl(storagePath);
-  return {
-    ok: true,
-    storagePath,
-    publicUrl: data?.publicUrl || '',
-    bucket: STORAGE_BUCKETS.MEDIA_PUBLIC,
-  };
 }
