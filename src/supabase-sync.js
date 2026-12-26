@@ -440,6 +440,7 @@ function mapLancamentoFromRemote(row) {
     type: row.tipo ?? row.type ?? 'entrada',
     date: row.data ?? row.entry_date ?? row.date ?? '',
     category: row.categoria ?? row.fonte ?? row.category ?? '',
+    paymentMethod: row.forma_pagamento ?? row.payment_method ?? '',
     costType:
       (row.tipo ?? row.type) === 'saida'
         ? row.natureza_gasto ?? row.cost_type ?? 'flexivel'
@@ -746,6 +747,7 @@ export async function upsertLancamentoFinanceiro(tx) {
     tipo: tx.type,
     data: tx.date,
     categoria: tx.category,
+    forma_pagamento: tx.type === 'entrada' ? tx.paymentMethod || null : tx.paymentMethod || null,
     natureza_gasto: tx.type === 'saida' ? tx.costType || 'flexivel' : null,
     descricao: tx.description,
     valor: Number(tx.amount || 0),

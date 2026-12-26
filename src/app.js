@@ -215,6 +215,8 @@ function parseBRLInput(raw) {
   return Number.isFinite(value) ? value : 0;
 }
 
+const PAYMENT_METHODS = ['Pix', 'Dinheiro', 'Crédito', 'Débito'];
+
 function canDownloadMetrics() {
   if (!ui.authUser) return false;
   return (
@@ -381,12 +383,13 @@ function exportMetricsCsv(requestedScope = '') {
       }),
       [],
       ['HISTÓRICO DE LANÇAMENTOS'],
-      ['Data', 'Tipo', 'Natureza', 'Categoria / Fonte', 'Descrição', 'Valor (R$)', 'Comprovante'],
+      ['Data', 'Tipo', 'Natureza', 'Categoria / Fonte', 'Forma de Pagamento', 'Descrição', 'Valor (R$)', 'Comprovante'],
       ...txs.map((t) => [
         formatDateBR(t.date),
         t.type === 'entrada' ? 'Entrada' : 'Saída',
         t.type === 'saida' ? (t.costType === 'fixo' ? 'Gasto fixo' : 'Gasto flexível') : '—',
         t.category || '',
+        t.paymentMethod || '—',
         t.description || '',
         formatCsvNumber(t.type === 'entrada' ? t.amount : -Number(t.amount || 0)),
         t.receipt?.fileName || (t.receipt?.storagePath ? 'PDF anexado' : 'Sem anexo'),
@@ -1541,6 +1544,7 @@ function renderFinanceView(canEdit = false) {
                         <span>${escapeHtml(formatDateBR(tx.date))}</span>
                         <span aria-hidden="true">·</span>
                         <span>${escapeHtml(tx.category || (isIncome ? 'Entrada' : 'Saída'))}</span>
+                        ${tx.paymentMethod ? `<span aria-hidden="true">·</span><span>${escapeHtml(tx.paymentMethod)}</span>` : ''}
                         ${costText ? `<span aria-hidden="true">·</span><span class="cost-tag ${tx.costType === 'fixo' ? 'cost-tag-fixo' : 'cost-tag-flexivel'}">${escapeHtml(costText)}</span>` : ''}
                       </span>
                     </div>
@@ -3153,13 +3157,34 @@ function renderModal() {
               }
             </div>
 
+            ${
+              isIncome
+                ? `<div class="field">
+                    <span class="label">3. Forma de pagamento *</span>
+                    <div class="chip-picker" role="radiogroup" aria-label="Forma de pagamento">
+                      ${PAYMENT_METHODS.map(
+                        (pm) => `
+                        <button
+                          type="button"
+                          class="chip-btn ${m.paymentMethod === pm ? 'is-selected-in' : ''}"
+                          data-action="pick-fin-payment"
+                          data-value="${escapeHtml(pm)}"
+                          aria-pressed="${m.paymentMethod === pm ? 'true' : 'false'}"
+                        >${escapeHtml(pm)}</button>
+                      `
+                      ).join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+
             <div class="field">
-              <label class="label" for="guided-date">3. Data</label>
+              <label class="label" for="guided-date">${isIncome ? '4. Data' : '3. Data'}</label>
               <input class="input" id="guided-date" name="date" type="date" value="${escapeHtml(m.date || todayIso())}" />
             </div>
 
             <div class="field">
-              <span class="label">4. Comprovante / Nota Fiscal (opcional)</span>
+              <span class="label">${isIncome ? '5. Comprovante / Nota Fiscal (opcional)' : '4. Comprovante / Nota Fiscal (opcional)'}</span>
               <input
                 type="file"
                 id="guided-receipt"
@@ -3174,7 +3199,7 @@ function renderModal() {
             </div>
 
             <div class="field">
-              <label class="label" for="guided-desc">5. Descrição curta (opcional)</label>
+              <label class="label" for="guided-desc">${isIncome ? '6. Descrição curta (opcional)' : '5. Descrição curta (opcional)'}</label>
               <input
                 class="input"
                 id="guided-desc"
@@ -4017,6 +4042,7 @@ async function handleClick(event) {
       category: items[0] || '',
       customMode: false,
       customName: '',
+      paymentMethod: '',
       costType: 'flexivel',
       date: todayIso(),
       description: '',
@@ -4025,6 +4051,15 @@ async function handleClick(event) {
     };
     renderModal();
     setTimeout(() => document.getElementById('guided-amount')?.focus(), 40);
+    return;
+  }
+
+  if (action === 'pick-fin-payment' && ui.modal?.type === 'finance-entry') {
+    const val = String(target.dataset.value || '');
+    if (PAYMENT_METHODS.includes(val)) {
+      ui.modal.paymentMethod = val;
+      renderModal();
+    }
     return;
   }
 
@@ -4605,6 +4640,11 @@ async function handleSubmit(event) {
       return;
     }
 
+    if (isIncome && !PAYMENT_METHODS.includes(m.paymentMethod)) {
+      showToast('Escolha a forma de pagamento (Pix, Dinheiro, Crédito ou Débito).', 'error');
+      return;
+    }
+
     const date = String(m.date || todayIso());
     const description = String(m.description || '').trim() || category;
     const txId = generateId('fin');
@@ -4647,6 +4687,7 @@ async function handleSubmit(event) {
       type: m.txType,
       date,
       category,
+      paymentMethod: isIncome ? m.paymentMethod : '',
       costType: isIncome ? null : m.costType === 'fixo' ? 'fixo' : 'flexivel',
       description,
       amount,
