@@ -1,0 +1,6 @@
+{
+  "name": "IBVE Sistema",
+  "description": "Sistema web mobile-first modular para gestão de células, atividades, solicitações de membresia e tesouraria da Igreja Batista Vida e Esperança.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

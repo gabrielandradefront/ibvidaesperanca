@@ -1,0 +1,3383 @@
+/**
+ * IBVE Sistema — Camada de interface e fluxos (app.js)
+ * Igreja Batista Vida e Esperança
+ * Arquitetura modular Vanilla JavaScript (ES Modules), mobile-first e sem emojis coloridos.
+ */
+
+import {
+  ROLES,
+  EDITORIAL_IMAGES,
+  SECTORS,
+  MEMBERSHIP_OPTIONS,
+  ALERT_RULES,
+  DEFAULT_INCOME_SOURCES,
+  DEFAULT_EXPENSE_CATEGORIES,
+  getRoleLevel,
+  getAllowedRolesForBase,
+  resolveBaseRoleForEmail,
+  resolveScopeForEmail,
+  toYouTubeEmbedUrl,
+  loadState,
+  saveState,
+  resetToSeed,
+  generateId,
+  getSortedMeetings,
+  getCellSummary,
+  collectAllAlerts,
+  computeFinanceTotals,
+  serializeBackupJson,
+  parseBackupJson,
+  formatBRL,
+  formatDateBR,
+  buildWhatsAppUrl,
+} from './core.js';
+import { icon, ibveEmblemSvg } from './icons.js';
+import { getSyncStatus } from './supabase-sync.js';
+import { normalizeReceiptToPdf, downloadReceiptPdf } from './pdf-receipt.js';
+
+/* -------------------------------------------------------------------------- */
+/* Estado de UI (sessão local)                                                */
+/* -------------------------------------------------------------------------- */
+
+let appState = loadState();
+
+const ui = {
+  role: 'visitante',
+  tab: 'inicio',
+  sessionEmail: '', // vazio = modo demonstração irrestrito; preenchido = aplica cascata por e-mail
+  bannerPlaying: true,
+  // Filtros
+  cellSearch: '',
+  cellSector: 'Todos',
+  supervisorSector: 'Azul',
+  supervisorOnlyAlerts: false,
+  leaderCellId: appState.cells[0]?.id || '',
+  membershipFilter: 'pendente',
+  financeFilter: 'todos',
+  financeSubTab: 'caixa', // 'caixa' | 'simulador'
+  selectedScenarioId: appState.financeScenarios?.[0]?.id || '',
+  // Confirmações inline (sem window.confirm)
+  confirmDelete: null, // ex.: { type: 'tx' | 'act' | 'cell' | 'mtg' | 'reset', id: string }
+  // Edições em modal
+  cropper: null,
+  modal: null,
+};
+
+const TABS_BY_ROLE = {
+  visitante: [
+    { id: 'inicio', label: 'Início', icon: 'home' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'celulas', label: 'Células', icon: 'users' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+    { id: 'membresia', label: 'Membresia', icon: 'userPlus' },
+  ],
+  membro: [
+    { id: 'inicio', label: 'Início', icon: 'home' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'celulas', label: 'Células', icon: 'users' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+    { id: 'membresia', label: 'Membresia', icon: 'userPlus' },
+  ],
+  lider: [
+    { id: 'celula', label: 'Minha Célula', icon: 'users' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+  ],
+  supervisor: [
+    { id: 'setor', label: 'Setores', icon: 'barChart' },
+    { id: 'alertas', label: 'Alertas', icon: 'alertTriangle' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+  ],
+  admin: [
+    { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+    { id: 'config', label: 'Configurações', icon: 'settings' },
+  ],
+  pastor: [
+    { id: 'executivo', label: 'Visão Geral', icon: 'barChart' },
+    { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
+    { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+  ],
+};
+
+/* -------------------------------------------------------------------------- */
+/* Utilitários seguros                                                        */
+/* -------------------------------------------------------------------------- */
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function todayIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function sectorBadgeClass(sector) {
+  const key = String(sector || '').toLowerCase();
+  if (key === 'azul') return 'sector-badge sector-badge-azul';
+  if (key === 'verde') return 'sector-badge sector-badge-verde';
+  if (key === 'vermelho') return 'sector-badge sector-badge-vermelho';
+  return 'sector-badge';
+}
+
+function sectorBadge(sector) {
+  return `<span class="${sectorBadgeClass(sector)}">Setor ${escapeHtml(sector)}</span>`;
+}
+
+function getActiveScope() {
+  return resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail);
+}
+
+function getLockedSector() {
+  const scope = getActiveScope();
+  return scope.baseRole === 'supervisor' && scope.sector ? scope.sector : null;
+}
+
+function getScopedCells() {
+  const lockedSector = getLockedSector();
+  if (lockedSector) {
+    return appState.cells.filter((c) => c.sector === lockedSector);
+  }
+  return appState.cells;
+}
+
+const DENSITY_BY_ROLE = {
+  visitante: 'editorial',
+  membro: 'editorial',
+  lider: 'pratico',
+  supervisor: 'monitoramento',
+  financeiro: 'sobrio',
+  admin: 'sobrio', // Assistente Financeiro
+  pastor: 'executivo',
+};
+
+function syncBodyDensity(roleId) {
+  const density = DENSITY_BY_ROLE[roleId] || 'editorial';
+  if (document.body.dataset.density !== density) {
+    document.body.dataset.density = density;
+  }
+  return density;
+}
+
+function getMotionDurationMs() {
+  const raw = getComputedStyle(document.body).getPropertyValue('--motion-duration').trim();
+  if (!raw) return 0;
+  if (raw.endsWith('ms')) return Math.max(0, Number.parseFloat(raw) || 0);
+  if (raw.endsWith('s')) return Math.max(0, (Number.parseFloat(raw) || 0) * 1000);
+  return 0;
+}
+
+function showToast(message, variant = 'default') {
+  const root = document.getElementById('toast-root');
+  if (!root) return;
+
+  const toast = document.createElement('div');
+  toast.className = `toast ${variant === 'success' ? 'toast-success' : variant === 'error' ? 'toast-error' : ''}`;
+  const iconName = variant === 'success' ? 'check' : variant === 'error' ? 'alertTriangle' : 'info';
+  toast.innerHTML = `${icon(iconName, 16)}<span>${escapeHtml(message)}</span>`;
+  root.appendChild(toast);
+
+  window.setTimeout(() => {
+    const duration = getMotionDurationMs();
+    if (duration <= 0) {
+      toast.remove();
+      return;
+    }
+    toast.classList.add('is-leaving');
+    window.setTimeout(() => toast.remove(), duration + 20);
+  }, 2800);
+}
+
+function persist(nextState) {
+  appState = saveState(nextState);
+}
+
+function copyText(text, successMsg) {
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => showToast(successMsg, 'success'))
+      .catch(() => fallbackCopy(text, successMsg));
+    return;
+  }
+  fallbackCopy(text, successMsg);
+}
+
+function fallbackCopy(text, successMsg) {
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.left = '-9999px';
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    document.body.removeChild(area);
+    showToast(successMsg, 'success');
+  } catch {
+    showToast('Não foi possível copiar automaticamente. Selecione o texto manualmente.', 'error');
+  }
+}
+
+function getLogoMarkup(size = 26) {
+  if (appState.church.logoDataUrl) {
+    return `<img src="${escapeHtml(appState.church.logoDataUrl)}" alt="Logo oficial da ${escapeHtml(appState.church.name)}" />`;
+  }
+  return ibveEmblemSvg(size);
+}
+
+const CELL_EDITORIAL_PHOTOS = [
+  EDITORIAL_IMAGES.cellLivingRoom,
+  EDITORIAL_IMAGES.fellowship,
+  EDITORIAL_IMAGES.bibleStudy,
+];
+
+function getActivityEditorialImage(act, idx = 0) {
+  if (act?.imageUrl) return act.imageUrl;
+  const fallback = [
+    EDITORIAL_IMAGES.worshipHall,
+    EDITORIAL_IMAGES.bibleStudy,
+    EDITORIAL_IMAGES.fellowship,
+  ];
+  return fallback[idx % fallback.length];
+}
+
+function renderMediaImg(src, alt) {
+  return `
+    <span class="media-fallback-label">${escapeHtml(alt)}</span>
+    <img
+      src="${escapeHtml(src)}"
+      alt="${escapeHtml(alt)}"
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      style="position:relative; z-index:1;"
+      onerror="this.style.display='none'"
+    />
+  `;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Componentes reutilizáveis                                                  */
+/* -------------------------------------------------------------------------- */
+
+function renderAlertsBlock(alerts) {
+  if (!alerts || alerts.length === 0) return '';
+  return alerts
+    .map((alert) => {
+      const isDrop = alert.type === 'queda';
+      return `
+        <div class="alert-strip ${isDrop ? 'alert-strip-drop' : 'alert-strip-mult'}" role="status">
+          <span class="alert-icon">${icon(isDrop ? 'trendingDown' : 'trendingUp', 16)}</span>
+          <div>
+            <span class="alert-label">Alerta de célula: ${escapeHtml(alert.label)}</span>
+            <span>${escapeHtml(alert.detail)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderCellCard(cell, options = {}) {
+  const {
+    showAlerts = false,
+    showActions = true,
+    showWhatsApp = true,
+    showManage = false,
+    editorialImage = null,
+  } = options;
+  const summary = getCellSummary(cell);
+  const borderClass = showAlerts
+    ? summary.hasDrop && summary.hasMultiplication
+      ? 'has-alert-both'
+      : summary.hasDrop
+        ? 'has-alert-drop'
+        : summary.hasMultiplication
+          ? 'has-alert-mult'
+          : ''
+    : '';
+
+  const waMessage = `Olá ${cell.leaderName}, encontrei a ${cell.name} (${cell.neighborhood}) no IBVE Sistema e gostaria de informações sobre o próximo encontro.`;
+  const waUrl = buildWhatsAppUrl(cell.leaderPhone, waMessage);
+
+  const isConfirmingDelete = ui.confirmDelete?.type === 'cell' && ui.confirmDelete?.id === cell.id;
+
+  const innerContent = `
+      <div class="cell-head">
+        <div>
+          <h3 class="cell-name">${escapeHtml(cell.name)}</h3>
+          <div class="meta-inline">
+            <span>${escapeHtml(cell.neighborhood)}</span>
+            <span aria-hidden="true">·</span>
+            <span>${escapeHtml(cell.schedule)}</span>
+          </div>
+        </div>
+        ${sectorBadge(cell.sector)}
+      </div>
+
+      <div class="stack-sm" style="font-size:13px; color:var(--text-secondary);">
+        <div>Líder: <strong style="color:var(--text-primary); font-weight:600;">${escapeHtml(cell.leaderName)}</strong></div>
+        <div>Endereço: ${escapeHtml(cell.address)}</div>
+      </div>
+
+      ${showAlerts ? renderAlertsBlock(summary.alerts) : ''}
+
+      <div class="cell-metrics">
+        <div>
+          <div class="cell-metric-label">Membros fixos</div>
+          <div class="cell-metric-val">${escapeHtml(cell.fixedMembers)}</div>
+        </div>
+        <div>
+          <div class="cell-metric-label">Anterior</div>
+          <div class="cell-metric-val">${summary.previousPresent !== null ? escapeHtml(summary.previousPresent) : '—'}</div>
+        </div>
+        <div>
+          <div class="cell-metric-label">Última presença</div>
+          <div class="cell-metric-val">${summary.latestPresent !== null ? escapeHtml(summary.latestPresent) : '—'}</div>
+        </div>
+      </div>
+
+      ${
+        showActions
+          ? `
+        <div class="cell-actions">
+          ${
+            showWhatsApp
+              ? `<a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-green btn-sm">
+                  ${icon('message', 15)}
+                  <span>WhatsApp do líder</span>
+                </a>`
+              : ''
+          }
+          ${
+            showManage
+              ? `<button type="button" class="btn btn-outline btn-sm" data-action="open-edit-cell" data-id="${escapeHtml(cell.id)}">
+                  ${icon('edit', 14)}
+                  <span>Editar</span>
+                </button>
+                <button type="button" class="btn btn-danger btn-sm" data-action="ask-delete" data-type="cell" data-id="${escapeHtml(cell.id)}">
+                  ${icon('trash', 14)}
+                  <span>Excluir</span>
+                </button>`
+              : ''
+          }
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        isConfirmingDelete
+          ? `
+        <div class="inline-confirm">
+          <span>Excluir esta célula e seu histórico?</span>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+            <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+  `;
+
+  if (editorialImage) {
+    return `
+      <article class="cell-card cell-card-editorial editorial-enter ${borderClass}">
+        <div class="media-frame cell-card-editorial-media">
+          ${renderMediaImg(editorialImage, `Encontro da ${cell.name} em ${cell.neighborhood}`)}
+        </div>
+        <div class="cell-card-editorial-body">
+          ${innerContent}
+        </div>
+      </article>
+    `;
+  }
+
+  return `<article class="cell-card ${borderClass}">${innerContent}</article>`;
+}
+
+function renderPixCard() {
+  const { pixKey, pixKeyType, pixHolder, pixBank } = appState.church;
+  return `
+    <section class="card stack-md" aria-label="Chave Pix para dízimos e ofertas">
+      <div>
+        <h2 class="card-title">Dízimos e ofertas (Pix)</h2>
+        <p class="card-desc">${escapeHtml(pixHolder)} · ${escapeHtml(pixBank)}</p>
+      </div>
+      <div class="pix-box">
+        <div class="stack-sm" style="gap:2px;">
+          <span class="field-hint">Chave (${escapeHtml(pixKeyType)})</span>
+          <span class="pix-key">${escapeHtml(pixKey)}</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="copy-pix">
+          ${icon('copy', 15)}
+          <span>Copiar chave Pix</span>
+        </button>
+      </div>
+    </section>
+  `;
+}
+
+function renderActivitiesView(canManage = false) {
+  const showPhotos = ui.role === 'visitante' || ui.role === 'membro';
+  const upcoming = [...appState.activities]
+    .filter((a) => a.status === 'futura')
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const past = [...appState.activities]
+    .filter((a) => a.status === 'realizada')
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+
+  const renderRow = (act, idx) => {
+    const isConfirming = ui.confirmDelete?.type === 'act' && ui.confirmDelete?.id === act.id;
+    const isInspire = act.tag === 'Inspire';
+    const textContent = `
+      <div class="item-row-inline">
+        <div class="stack-sm" style="gap:4px;">
+          <div class="row-wrap" style="gap:8px; align-items:center;">
+            <strong style="font-size:15px; font-weight:600; color:var(--text-primary);">${escapeHtml(act.title)}</strong>
+            ${isInspire ? `<span class="inspire-tag">Inspire</span>` : ''}
+          </div>
+          <div class="meta-inline">
+            <span>${escapeHtml(formatDateBR(act.date))} às ${escapeHtml(act.time)}</span>
+            <span aria-hidden="true">·</span>
+            <span>${escapeHtml(act.location)}</span>
+            <span aria-hidden="true">·</span>
+            <span>${escapeHtml(act.category)}</span>
+          </div>
+          ${act.description ? `<p style="margin:2px 0 0; font-size:13px; color:var(--text-secondary);">${escapeHtml(act.description)}</p>` : ''}
+        </div>
+        ${
+          canManage
+            ? `<div class="row-wrap">
+                <button type="button" class="btn btn-outline btn-sm" data-action="toggle-activity-status" data-id="${escapeHtml(act.id)}">
+                  ${icon('check', 14)}
+                  <span>${act.status === 'futura' ? 'Marcar realizada' : 'Reabrir'}</span>
+                </button>
+                <button type="button" class="btn btn-danger btn-sm" data-action="ask-delete" data-type="act" data-id="${escapeHtml(act.id)}">
+                  ${icon('trash', 14)}
+                  <span>Excluir</span>
+                </button>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+
+    return `
+      <div class="item-row ${showPhotos ? 'editorial-enter' : ''}">
+        ${
+          showPhotos
+            ? `<div class="activity-editorial-row">
+                <div class="media-frame">
+                  ${renderMediaImg(getActivityEditorialImage(act, idx), act.title)}
+                </div>
+                ${textContent}
+              </div>`
+            : textContent
+        }
+        ${
+          isConfirming
+            ? `<div class="inline-confirm">
+                <span>Remover esta atividade do calendário?</span>
+                <div class="row-wrap">
+                  <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                  <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  };
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Atividades</h1>
+    </div>
+
+    ${
+      canManage
+        ? `
+      <details class="collapsible" open>
+        <summary>
+          <div class="summary-left">
+            <span class="summary-title">${icon('plus', 16)} Nova atividade</span>
+          </div>
+          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+        </summary>
+        <div class="collapsible-body">
+          <form id="form-activity" class="form-grid form-grid-2" style="padding-top:14px;">
+            <div class="field field-full">
+              <label class="label" for="act-title">Título da atividade</label>
+              <input class="input" id="act-title" name="title" required placeholder="Ex.: Culto de Oração" />
+            </div>
+            <div class="field">
+              <label class="label" for="act-date">Data</label>
+              <input class="input" id="act-date" name="date" type="date" required value="${escapeHtml(todayIso())}" />
+            </div>
+            <div class="field">
+              <label class="label" for="act-time">Horário</label>
+              <input class="input" id="act-time" name="time" required placeholder="Ex.: 19h30" />
+            </div>
+            <div class="field">
+              <label class="label" for="act-location">Local</label>
+              <input class="input" id="act-location" name="location" required placeholder="Ex.: Templo Principal" />
+            </div>
+            <div class="field">
+              <label class="label" for="act-category">Categoria</label>
+              <select class="select" id="act-category" name="category">
+                <option value="Culto">Culto</option>
+                <option value="Jovens">Jovens</option>
+                <option value="Liderança">Liderança</option>
+                <option value="Membresia">Membresia</option>
+                <option value="Evento">Evento</option>
+                <option value="Ação Social">Ação Social</option>
+              </select>
+            </div>
+            <div class="field field-full">
+              <label class="label" for="act-desc">Descrição (opcional)</label>
+              <textarea class="textarea" id="act-desc" name="description" placeholder="Informações úteis para membros e visitantes"></textarea>
+            </div>
+            <div class="field field-full">
+              <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:500;">
+                <input type="checkbox" name="isInspire" style="width:16px; height:16px; accent-color:var(--accent-blue);" />
+                <span>Marcar com tag Inspire (atividade jovem)</span>
+              </label>
+            </div>
+            <div class="field-full row-wrap">
+              <button type="submit" class="btn btn-primary">
+                ${icon('plus', 15)}
+                <span>Cadastrar atividade</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </details>
+    `
+        : ''
+    }
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('calendar', 16)} Próximas atividades</span>
+          <span class="summary-sub">${upcoming.length} agendada(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        ${
+          upcoming.length > 0
+            ? `<div class="item-list">${upcoming.map(renderRow).join('')}</div>`
+            : `<div class="empty-state">${icon('calendar', 24)}<span>Nenhuma atividade futura cadastrada no momento.</span></div>`
+        }
+      </div>
+    </details>
+
+    <details class="collapsible">
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('clock', 16)} Atividades realizadas</span>
+          <span class="summary-sub">${past.length} registrada(s) no histórico</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        ${
+          past.length > 0
+            ? `<div class="item-list">${past.map(renderRow).join('')}</div>`
+            : `<div class="empty-state">${icon('clock', 24)}<span>Nenhuma atividade realizada registrada.</span></div>`
+        }
+      </div>
+    </details>
+  `;
+}
+
+function renderMembershipQueue(canDecide = true) {
+  const counts = {
+    todas: appState.membershipRequests.length,
+    pendente: appState.membershipRequests.filter((r) => r.status === 'pendente').length,
+    aprovada: appState.membershipRequests.filter((r) => r.status === 'aprovada').length,
+    recusada: appState.membershipRequests.filter((r) => r.status === 'recusada').length,
+  };
+
+  const filtered =
+    ui.membershipFilter === 'todas'
+      ? appState.membershipRequests
+      : appState.membershipRequests.filter((r) => r.status === ui.membershipFilter);
+
+  const statusLabel = {
+    pendente: 'Pendente',
+    aprovada: 'Aprovada',
+    recusada: 'Recusada',
+  };
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Membresia</h1>
+    </div>
+
+    <div class="filter-bar">
+      <div class="segmented" role="tablist" aria-label="Filtrar solicitações de membresia">
+        <button type="button" class="seg-btn ${ui.membershipFilter === 'pendente' ? 'is-active' : ''}" data-action="filter-membership" data-value="pendente">
+          Pendentes (${counts.pendente})
+        </button>
+        <button type="button" class="seg-btn ${ui.membershipFilter === 'aprovada' ? 'is-active' : ''}" data-action="filter-membership" data-value="aprovada">
+          Aprovadas (${counts.aprovada})
+        </button>
+        <button type="button" class="seg-btn ${ui.membershipFilter === 'recusada' ? 'is-active' : ''}" data-action="filter-membership" data-value="recusada">
+          Recusadas (${counts.recusada})
+        </button>
+        <button type="button" class="seg-btn ${ui.membershipFilter === 'todas' ? 'is-active' : ''}" data-action="filter-membership" data-value="todas">
+          Todas (${counts.todas})
+        </button>
+      </div>
+    </div>
+
+    <section class="card">
+      ${
+        filtered.length > 0
+          ? `
+        <div class="item-list">
+          ${filtered
+            .map(
+              (req) => `
+            <div class="item-row">
+              <div class="row-between">
+                <div>
+                  <strong style="font-size:15px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
+                  <div class="meta-inline">
+                    <span>${escapeHtml(req.reason)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Enviada em ${escapeHtml(formatDateBR(req.createdAt))}</span>
+                  </div>
+                </div>
+                <span class="status-text status-${escapeHtml(req.status)}">${escapeHtml(statusLabel[req.status] || req.status)}</span>
+              </div>
+
+              <div class="stack-sm" style="gap:3px; font-size:13px; color:var(--text-secondary);">
+                <div>Contato: ${escapeHtml(req.phone)}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>
+                ${req.originChurch ? `<div>Igreja de origem: <strong style="font-weight:500; color:var(--text-primary);">${escapeHtml(req.originChurch)}</strong></div>` : ''}
+                ${req.cellInterest ? `<div>Célula de interesse: ${escapeHtml(req.cellInterest)}</div>` : ''}
+                ${req.notes ? `<div>Observações: ${escapeHtml(req.notes)}</div>` : ''}
+                ${req.decisionNote ? `<div style="color:var(--text-primary);">Parecer: ${escapeHtml(req.decisionNote)}</div>` : ''}
+              </div>
+
+              ${
+                canDecide
+                  ? `
+                <div class="row-wrap" style="padding-top:4px;">
+                  ${
+                    req.status !== 'aprovada'
+                      ? `<button type="button" class="btn btn-green btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="aprovada">
+                          ${icon('check', 14)}
+                          <span>Aprovar</span>
+                        </button>`
+                      : ''
+                  }
+                  ${
+                    req.status !== 'recusada'
+                      ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
+                          ${icon('x', 14)}
+                          <span>Recusar</span>
+                        </button>`
+                      : ''
+                  }
+                </div>
+              `
+                  : ''
+              }
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+      `
+          : `<div class="empty-state">${icon('clipboard', 24)}<span>Nenhuma solicitação neste filtro.</span></div>`
+      }
+    </section>
+  `;
+}
+
+function renderFinanceSimulator(canEdit) {
+  const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
+  const scenarios = appState.financeScenarios || [];
+  let active = scenarios.find((s) => s.id === ui.selectedScenarioId) || scenarios[0] || null;
+  if (active) ui.selectedScenarioId = active.id;
+
+  const months = Math.max(1, Math.min(24, Number(active?.months || 6)));
+  const startingBalance = Number(active?.startingBalance || 0);
+  const monthlyIncome = active
+    ? sources.reduce((sum, src) => sum + Number(active.sources?.[src] || 0), 0)
+    : 0;
+  const fixedExp = Number(active?.fixedExpenses || 0);
+  const flexExp = Number(active?.flexibleExpenses || 0);
+  const monthlyExpense = fixedExp + flexExp;
+  const monthlyNet = monthlyIncome - monthlyExpense;
+  const projectedEnd = startingBalance + monthlyNet * months;
+  const runway = monthlyNet < 0 ? Math.max(0, startingBalance / Math.abs(monthlyNet)) : null;
+
+  const projection = [];
+  let running = startingBalance;
+  for (let i = 1; i <= months; i += 1) {
+    running += monthlyNet;
+    projection.push({ month: i, income: monthlyIncome, expense: monthlyExpense, net: monthlyNet, balance: running });
+  }
+  const maxAbs = Math.max(1, ...projection.map((p) => Math.abs(p.balance)), Math.abs(startingBalance));
+
+  return `
+    <div class="sim-notice" role="status">
+      ${icon('sliders', 16)}
+      <span>Simulação isolada: os cenários abaixo <strong>não alteram o caixa real</strong> da igreja.</span>
+    </div>
+
+    <section class="card stack-md">
+      <div class="row-between">
+        <div class="field" style="min-width:220px; flex:1; max-width:340px;">
+          <label class="label" for="scenario-select">Cenário selecionado</label>
+          <select class="select" id="scenario-select">
+            ${scenarios
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.id)}" ${s.id === active?.id ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.months)} meses)</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+        ${
+          canEdit
+            ? `<div class="row-wrap" style="align-self:flex-end;">
+                <button type="button" class="btn btn-outline btn-sm" data-action="new-scenario">
+                  ${icon('plus', 14)}
+                  <span>Novo cenário</span>
+                </button>
+                ${
+                  scenarios.length > 1 && active
+                    ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-scenario" data-id="${escapeHtml(active.id)}">
+                        ${icon('trash', 14)}
+                        <span>Remover</span>
+                      </button>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+      </div>
+
+      ${
+        active
+          ? `
+        <form id="form-scenario" class="form-grid form-grid-3">
+          <div class="field">
+            <label class="label" for="scen-name">Nome do cenário</label>
+            <input class="input" id="scen-name" name="name" ${canEdit ? '' : 'disabled'} required value="${escapeHtml(active.name)}" />
+          </div>
+          <div class="field">
+            <label class="label" for="scen-start">Saldo inicial projetado (R$)</label>
+            <input class="input mono" id="scen-start" name="startingBalance" type="number" step="0.01" ${canEdit ? '' : 'disabled'} value="${escapeHtml(startingBalance)}" />
+          </div>
+          <div class="field">
+            <label class="label" for="scen-months">Horizonte</label>
+            <select class="select" id="scen-months" name="months" ${canEdit ? '' : 'disabled'}>
+              ${[3, 6, 12]
+                .map((m) => `<option value="${m}" ${months === m ? 'selected' : ''}>${m} meses</option>`)
+                .join('')}
+            </select>
+          </div>
+
+          <div class="field field-full">
+            <span class="label">Entradas mensais estimadas por fonte</span>
+          </div>
+          ${sources
+            .map(
+              (src) => `
+            <div class="field">
+              <label class="label" for="scen-src-${escapeHtml(src)}">${escapeHtml(src)} (R$/mês)</label>
+              <input class="input mono" id="scen-src-${escapeHtml(src)}" name="src__${escapeHtml(src)}" type="number" step="0.01" min="0" ${canEdit ? '' : 'disabled'} value="${escapeHtml(active.sources?.[src] ?? 0)}" />
+            </div>
+          `
+            )
+            .join('')}
+
+          <div class="field field-full">
+            <span class="label">Saídas mensais estimadas</span>
+          </div>
+          <div class="field">
+            <label class="label" for="scen-fixed">Gastos fixos (R$/mês)</label>
+            <input class="input mono" id="scen-fixed" name="fixedExpenses" type="number" step="0.01" min="0" ${canEdit ? '' : 'disabled'} value="${escapeHtml(fixedExp)}" />
+          </div>
+          <div class="field">
+            <label class="label" for="scen-flex">Gastos flexíveis (R$/mês)</label>
+            <input class="input mono" id="scen-flex" name="flexibleExpenses" type="number" step="0.01" min="0" ${canEdit ? '' : 'disabled'} value="${escapeHtml(flexExp)}" />
+          </div>
+          ${
+            canEdit
+              ? `<div class="field-full">
+                  <button type="submit" class="btn btn-primary btn-sm">
+                    ${icon('check', 14)}
+                    <span>Salvar e recalcular cenário</span>
+                  </button>
+                </div>`
+              : ''
+          }
+        </form>
+      `
+          : `<div class="empty-state">${icon('sliders', 24)}<span>Nenhum cenário cadastrado.</span></div>`
+      }
+    </section>
+
+    <div class="stats-grid stats-grid-4">
+      <div class="stat-card">
+        <span class="stat-label">Entradas / mês</span>
+        <span class="stat-value stat-value-sm stat-green mono">${escapeHtml(formatBRL(monthlyIncome))}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Saídas / mês</span>
+        <span class="stat-value stat-value-sm stat-danger mono">${escapeHtml(formatBRL(monthlyExpense))}</span>
+        <span class="stat-note">Fixos ${escapeHtml(formatBRL(fixedExp))} · Flex. ${escapeHtml(formatBRL(flexExp))}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Resultado mensal</span>
+        <span class="stat-value stat-value-sm ${monthlyNet >= 0 ? 'stat-green' : 'stat-danger'} mono">${monthlyNet >= 0 ? '+' : ''}${escapeHtml(formatBRL(monthlyNet))}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Saldo em ${months} meses</span>
+        <span class="stat-value stat-value-sm ${projectedEnd >= 0 ? 'stat-blue' : 'stat-danger'} mono">${escapeHtml(formatBRL(projectedEnd))}</span>
+        <span class="stat-note">${runway !== null ? `Cobertura: ${runway.toFixed(1)} mês(es)` : 'Projeção sustentável'}</span>
+      </div>
+    </div>
+
+    <section class="card stack-md">
+      <h2 class="card-title">Projeção mês a mês</h2>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Mês</th>
+              <th class="num">Entradas</th>
+              <th class="num">Saídas</th>
+              <th class="num">Saldo acumulado</th>
+              <th style="min-width:120px;">Tendência</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${projection
+              .map((p) => {
+                const pct = Math.max(4, Math.min(100, Math.round((Math.abs(p.balance) / maxAbs) * 100)));
+                const barClass = p.balance >= 0 ? 'bar-verde' : 'bar-vermelho';
+                return `
+                  <tr>
+                    <td class="tabular">Mês ${p.month}</td>
+                    <td class="num mono stat-green">${escapeHtml(formatBRL(p.income))}</td>
+                    <td class="num mono stat-danger">${escapeHtml(formatBRL(p.expense))}</td>
+                    <td class="num mono ${p.balance >= 0 ? 'stat-blue' : 'stat-danger'}"><strong>${escapeHtml(formatBRL(p.balance))}</strong></td>
+                    <td>
+                      <div class="bar-track">
+                        <div class="bar-fill ${barClass}" style="width:${pct}%;"></div>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+function renderFinanceView(canEdit = false) {
+  const totals = computeFinanceTotals(appState.financeTransactions);
+  const fixedTotal = appState.financeTransactions
+    .filter((t) => t.type === 'saida' && t.costType === 'fixo')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const flexibleTotal = appState.financeTransactions
+    .filter((t) => t.type === 'saida' && t.costType !== 'fixo')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
+  const sorted = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const filtered =
+    ui.financeFilter === 'todos' ? sorted : sorted.filter((t) => t.type === ui.financeFilter);
+
+  const subTabNav = `
+    <div class="filter-bar">
+      <div class="segmented" role="tablist" aria-label="Alternar caixa real e simulador">
+        <button type="button" class="seg-btn ${ui.financeSubTab === 'caixa' ? 'is-active' : ''}" data-action="switch-finance-subtab" data-value="caixa">
+          Caixa real
+        </button>
+        <button type="button" class="seg-btn ${ui.financeSubTab === 'simulador' ? 'is-active' : ''}" data-action="switch-finance-subtab" data-value="simulador">
+          Simulador de cenários
+        </button>
+      </div>
+    </div>
+  `;
+
+  if (ui.financeSubTab === 'simulador') {
+    return `
+      <div class="page-header">
+        <h1 class="page-title">Financeiro</h1>
+      </div>
+      ${subTabNav}
+      ${renderFinanceSimulator(canEdit)}
+    `;
+  }
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Financeiro</h1>
+    </div>
+
+    ${subTabNav}
+
+    <div class="stats-grid stats-grid-3">
+      <div class="stat-card">
+        <span class="stat-label">Entradas</span>
+        <span class="stat-value stat-green mono">${escapeHtml(formatBRL(totals.income))}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Saídas</span>
+        <span class="stat-value stat-danger mono">${escapeHtml(formatBRL(totals.expense))}</span>
+        <span class="stat-note">Fixos: ${escapeHtml(formatBRL(fixedTotal))} · Flexíveis: ${escapeHtml(formatBRL(flexibleTotal))}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Saldo atual</span>
+        <span class="stat-value ${totals.balance >= 0 ? 'stat-blue' : 'stat-danger'} mono">${escapeHtml(formatBRL(totals.balance))}</span>
+      </div>
+    </div>
+
+    ${
+      canEdit
+        ? `
+      <details class="collapsible">
+        <summary>
+          <div class="summary-left">
+            <span class="summary-title">${icon('wallet', 16)} Fontes de entrada</span>
+            <span class="summary-sub">${sources.length} fonte(s) ativa(s)</span>
+          </div>
+          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+        </summary>
+        <div class="collapsible-body stack-md" style="padding-top:14px;">
+          <div class="source-chip-list">
+            ${sources
+              .map((src) => {
+                const isDefault = DEFAULT_INCOME_SOURCES.includes(src);
+                return `
+                  <span class="source-chip">
+                    <span>${escapeHtml(src)}</span>
+                    ${
+                      !isDefault
+                        ? `<button type="button" data-action="remove-finance-source" data-value="${escapeHtml(src)}" aria-label="Remover fonte ${escapeHtml(src)}">${icon('x', 12)}</button>`
+                        : ''
+                    }
+                  </span>
+                `;
+              })
+              .join('')}
+          </div>
+          <form id="form-finance-source" class="row-wrap" style="gap:8px;">
+            <input class="input" name="sourceName" required placeholder="Nova fonte (ex.: Bazar, Livraria)" style="max-width:280px;" />
+            <button type="submit" class="btn btn-outline btn-sm">
+              ${icon('plus', 14)}
+              <span>Adicionar fonte</span>
+            </button>
+          </form>
+        </div>
+      </details>
+
+      <details class="collapsible" open>
+        <summary>
+          <div class="summary-left">
+            <span class="summary-title">${icon('plus', 16)} Novo lançamento</span>
+          </div>
+          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+        </summary>
+        <div class="collapsible-body">
+          <form id="form-finance" class="form-grid form-grid-2" style="padding-top:14px;">
+            <div class="field">
+              <label class="label" for="fin-type">Tipo</label>
+              <select class="select" id="fin-type" name="type">
+                <option value="entrada">Entrada</option>
+                <option value="saida">Saída</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="label" for="fin-date">Data</label>
+              <input class="input" id="fin-date" name="date" type="date" required value="${escapeHtml(todayIso())}" />
+            </div>
+            <div class="field">
+              <label class="label" for="fin-category">Fonte / Categoria</label>
+              <select class="select" id="fin-category" name="category">
+                ${sources.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field" id="fin-cost-type-wrap" style="display:none;">
+              <label class="label" for="fin-cost-type">Natureza do gasto</label>
+              <select class="select" id="fin-cost-type" name="costType">
+                <option value="fixo">Gasto fixo</option>
+                <option value="flexivel">Gasto flexível</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="label" for="fin-amount">Valor (R$)</label>
+              <input class="input mono" id="fin-amount" name="amount" type="number" step="0.01" min="0.01" required placeholder="0.00" />
+            </div>
+            <div class="field field-full">
+              <label class="label" for="fin-desc">Descrição</label>
+              <input class="input" id="fin-desc" name="description" required placeholder="Ex.: Dízimos culto dominical" />
+            </div>
+            <div class="field field-full">
+              <label class="label" for="fin-receipt">Nota fiscal / comprovante (opcional)</label>
+              <input class="input" id="fin-receipt" name="receipt" type="file" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
+              <span class="field-hint">Aceita JPG, JPEG, PNG ou PDF (até 2,5 MB). Imagens são convertidas automaticamente para PDF.</span>
+            </div>
+            <div class="field-full">
+              <button type="submit" class="btn btn-primary">
+                ${icon('plus', 15)}
+                <span>Adicionar lançamento</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </details>
+    `
+        : ''
+    }
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('wallet', 16)} Extrato de lançamentos</span>
+          <span class="summary-sub">${filtered.length} registro(s) exibido(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        <div class="filter-bar" style="padding:14px 0 10px;">
+          <div class="segmented" role="tablist" aria-label="Filtrar lançamentos financeiros">
+            <button type="button" class="seg-btn ${ui.financeFilter === 'todos' ? 'is-active' : ''}" data-action="filter-finance" data-value="todos">Todos</button>
+            <button type="button" class="seg-btn ${ui.financeFilter === 'entrada' ? 'is-active' : ''}" data-action="filter-finance" data-value="entrada">Entradas</button>
+            <button type="button" class="seg-btn ${ui.financeFilter === 'saida' ? 'is-active' : ''}" data-action="filter-finance" data-value="saida">Saídas</button>
+          </div>
+        </div>
+
+        ${
+          filtered.length > 0
+            ? `
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Data</th>
+                  <th>Descrição</th>
+                  <th>Fonte / Categoria</th>
+                  <th>Tipo</th>
+                  <th>Nota fiscal</th>
+                  <th class="num">Valor</th>
+                  ${canEdit ? '<th class="num">Ações</th>' : ''}
+                </tr>
+              </thead>
+              <tbody>
+                ${filtered
+                  .map((tx) => {
+                    const isConfirming = ui.confirmDelete?.type === 'tx' && ui.confirmDelete?.id === tx.id;
+                    const costTag =
+                      tx.type === 'saida'
+                        ? `<span class="cost-tag ${tx.costType === 'fixo' ? 'cost-tag-fixo' : 'cost-tag-flexivel'}">${tx.costType === 'fixo' ? 'Fixo' : 'Flexível'}</span>`
+                        : '';
+                    const receiptCell = tx.receipt?.dataUrl
+                      ? `<button type="button" class="receipt-link" data-action="download-receipt" data-id="${escapeHtml(tx.id)}" title="${escapeHtml(tx.receipt.fileName || 'nota.pdf')}">
+                          ${icon('fileText', 13)}
+                          <span>PDF</span>
+                        </button>`
+                      : canEdit
+                        ? `<label class="btn btn-outline btn-sm" style="cursor:pointer; min-height:28px; padding:4px 8px; font-size:11px;">
+                            ${icon('upload', 12)}
+                            <span>Anexar</span>
+                            <input type="file" class="file-input-hidden" data-action="attach-receipt" data-id="${escapeHtml(tx.id)}" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
+                          </label>`
+                        : '<span style="color:var(--text-muted); font-size:12px;">—</span>';
+                    return `
+                      <tr>
+                        <td class="tabular">${escapeHtml(formatDateBR(tx.date))}</td>
+                        <td>${escapeHtml(tx.description)}</td>
+                        <td style="color:var(--text-secondary);">${escapeHtml(tx.category)}</td>
+                        <td>
+                          <div class="row-wrap" style="gap:6px; align-items:center;">
+                            <span class="status-text ${tx.type === 'entrada' ? 'status-aprovada' : 'status-recusada'}">
+                              ${tx.type === 'entrada' ? 'Entrada' : 'Saída'}
+                            </span>
+                            ${costTag}
+                          </div>
+                        </td>
+                        <td>${receiptCell}</td>
+                        <td class="num mono ${tx.type === 'entrada' ? 'stat-green' : 'stat-danger'}">
+                          ${tx.type === 'entrada' ? '+' : '-'} ${escapeHtml(formatBRL(tx.amount))}
+                        </td>
+                        ${
+                          canEdit
+                            ? `<td class="num">
+                                ${
+                                  isConfirming
+                                    ? `<div class="row-wrap" style="justify-content:flex-end;">
+                                        <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                                        <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>
+                                      </div>`
+                                    : `<button type="button" class="btn btn-ghost btn-sm" data-action="ask-delete" data-type="tx" data-id="${escapeHtml(tx.id)}" aria-label="Excluir lançamento">
+                                        ${icon('trash', 15)}
+                                      </button>`
+                                }
+                              </td>`
+                            : ''
+                        }
+                      </tr>
+                    `;
+                  })
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        `
+            : `<div class="empty-state">${icon('wallet', 24)}<span>Nenhum lançamento encontrado para este filtro.</span></div>`
+        }
+      </div>
+    </details>
+
+    ${renderPixCard()}
+  `;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Telas por Perfil                                                           */
+/* -------------------------------------------------------------------------- */
+
+function renderInspireSchoolView() {
+  const unlocked = getRoleLevel(ui.role) >= getRoleLevel('membro');
+  const badgeText = appState.inspireSchool?.badge || 'Novidade / Em construção';
+  const rawYt = appState.inspireSchool?.youtubeUrl || '';
+  const embedUrl = toYouTubeEmbedUrl(rawYt);
+  const tracks = appState.inspireSchool?.tracks || [];
+
+  return `
+    <div class="page-header">
+      <div class="row-wrap" style="gap:10px; align-items:center;">
+        <h1 class="page-title">Inspire School</h1>
+        <span class="construction-badge">${escapeHtml(badgeText)}</span>
+      </div>
+    </div>
+
+    ${
+      !unlocked
+        ? `
+      <section class="card locked-panel">
+        <div class="locked-icon-circle">${icon('lock', 24)}</div>
+        <h2 class="card-title">Acesso restrito a membros</h2>
+        <p style="margin:0; max-width:440px; font-size:14px; color:var(--text-secondary);">
+          O conteúdo da Inspire School está disponível a partir do nível <strong>Membro</strong> e níveis superiores na cascata de acesso.
+        </p>
+        <div class="row-wrap" style="justify-content:center; padding-top:4px;">
+          <button type="button" class="btn btn-primary" data-action="go-tab" data-tab="membresia">
+            ${icon('userPlus', 15)}
+            <span>Solicitar membresia</span>
+          </button>
+        </div>
+      </section>
+    `
+        : `
+      <section class="card stack-md">
+        <div class="video-embed-slot">
+          ${
+            embedUrl
+              ? `<iframe src="${escapeHtml(embedUrl)}" title="Inspire School — Aula em vídeo" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>`
+              : `<div class="stack-sm" style="align-items:center; text-align:center; padding:24px; color:var(--text-muted);">
+                  ${icon('play', 32)}
+                  <strong style="color:var(--text-primary); font-size:15px;">Slot preparado para embed do YouTube</strong>
+                  <span style="font-size:13px; max-width:420px;">Adicione o link do vídeo ou transmissão nas Configurações (Admin) quando a primeira aula for publicada.</span>
+                </div>`
+          }
+        </div>
+      </section>
+
+      <details class="collapsible" open>
+        <summary>
+          <div class="summary-left">
+            <span class="summary-title">${icon('bookOpen', 16)} Trilhas previstas</span>
+            <span class="summary-sub">${tracks.length} trilha(s) em preparação</span>
+          </div>
+          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+        </summary>
+        <div class="collapsible-body">
+          <div class="item-list">
+            ${tracks
+              .map(
+                (t) => `
+              <div class="item-row">
+                <div class="row-wrap" style="gap:8px; align-items:center;">
+                  <strong style="font-size:14px; font-weight:600;">${escapeHtml(t.title)}</strong>
+                  <span class="inspire-tag">Inspire</span>
+                </div>
+                <p style="margin:0; font-size:13px; color:var(--text-secondary);">${escapeHtml(t.summary)}</p>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      </details>
+    `
+    }
+  `;
+}
+
+function renderVisitante() {
+  if (ui.tab === 'atividades') return renderActivitiesView(false);
+
+  const lockedSector = getLockedSector();
+  const scopedCells = getScopedCells();
+
+  if (ui.tab === 'celulas') {
+    const query = ui.cellSearch.trim().toLowerCase();
+    const activeSectorFilter = lockedSector || ui.cellSector;
+    const cells = scopedCells.filter((cell) => {
+      const matchesSector = activeSectorFilter === 'Todos' || cell.sector === activeSectorFilter;
+      const matchesSearch =
+        !query ||
+        cell.neighborhood.toLowerCase().includes(query) ||
+        cell.name.toLowerCase().includes(query) ||
+        cell.leaderName.toLowerCase().includes(query) ||
+        cell.sector.toLowerCase().includes(query);
+      return matchesSector && matchesSearch;
+    });
+
+    return `
+      <div class="page-header">
+        <h1 class="page-title">Células</h1>
+      </div>
+
+      <section class="card stack-md">
+        <div class="filter-bar">
+          <div class="search-wrap">
+            <span class="search-icon">${icon('search', 16)}</span>
+            <input
+              type="search"
+              class="input"
+              id="cell-search-input"
+              placeholder="Buscar por bairro, nome da célula ou líder"
+              value="${escapeHtml(ui.cellSearch)}"
+              aria-label="Buscar célula por bairro ou nome"
+            />
+          </div>
+          ${
+            lockedSector
+              ? `<div class="row-wrap" style="gap:8px; align-items:center;" aria-label="Setor vinculado">
+                  ${icon('lock', 14)}
+                  ${sectorBadge(lockedSector)}
+                </div>`
+              : `<div class="segmented" role="tablist" aria-label="Filtrar células por setor">
+                  <button type="button" class="seg-btn ${ui.cellSector === 'Todos' ? 'is-active' : ''}" data-action="filter-cell-sector" data-value="Todos">Todos</button>
+                  <button type="button" class="seg-btn ${ui.cellSector === 'Azul' ? 'is-active-azul' : ''}" data-action="filter-cell-sector" data-value="Azul">Azul</button>
+                  <button type="button" class="seg-btn ${ui.cellSector === 'Verde' ? 'is-active-verde' : ''}" data-action="filter-cell-sector" data-value="Verde">Verde</button>
+                  <button type="button" class="seg-btn ${ui.cellSector === 'Vermelho' ? 'is-active-vermelho' : ''}" data-action="filter-cell-sector" data-value="Vermelho">Vermelho</button>
+                </div>`
+          }
+        </div>
+        <div class="meta-inline">
+          <span>${cells.length} célula(s) encontrada(s)</span>
+        </div>
+      </section>
+
+      ${
+        cells.length > 0
+          ? `<div class="grid-2">${cells
+              .map((c, idx) =>
+                renderCellCard(c, {
+                  showAlerts: false,
+                  showWhatsApp: true,
+                  editorialImage: CELL_EDITORIAL_PHOTOS[idx % CELL_EDITORIAL_PHOTOS.length],
+                })
+              )
+              .join('')}</div>`
+          : `<div class="card empty-state">${icon('search', 24)}<span>Nenhuma célula encontrada com esse filtro.</span><button type="button" class="btn btn-outline btn-sm" data-action="clear-cell-filters">Limpar filtros</button></div>`
+      }
+    `;
+  }
+
+  if (ui.tab === 'membresia') {
+    const cellOptions = scopedCells
+      .map((c) => `<option value="${escapeHtml(`${c.name} (${c.sector})`)}">${escapeHtml(c.name)} — ${escapeHtml(c.neighborhood)} (Setor ${escapeHtml(c.sector)})</option>`)
+      .join('');
+
+    return `
+      <div class="page-header">
+        <h1 class="page-title">Solicitação de membresia</h1>
+      </div>
+
+      <section class="card">
+        <form id="form-membership" class="form-grid form-grid-2">
+          <div class="field">
+            <label class="label" for="mem-name">Nome completo</label>
+            <input class="input" id="mem-name" name="fullName" required placeholder="Seu nome completo" />
+          </div>
+          <div class="field">
+            <label class="label" for="mem-phone">Telefone / WhatsApp</label>
+            <input class="input" id="mem-phone" name="phone" required placeholder="(11) 99999-9999" />
+          </div>
+          <div class="field">
+            <label class="label" for="mem-email">E-mail (opcional)</label>
+            <input class="input" id="mem-email" name="email" type="email" placeholder="voce@exemplo.com" />
+          </div>
+          <div class="field">
+            <label class="label" for="mem-reason">Forma de entrada</label>
+            <select class="select" id="mem-reason" name="reason" required>
+              ${MEMBERSHIP_OPTIONS.map((opt) => `<option value="${escapeHtml(opt)}">${escapeHtml(opt)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="mem-origin">Igreja de origem (opcional)</label>
+            <input class="input" id="mem-origin" name="originChurch" placeholder="Ex.: Igreja Batista do Bairro" />
+            <span class="field-hint">Informe quando for transferência ou aclamação.</span>
+          </div>
+          <div class="field">
+            <label class="label" for="mem-cell">Célula de interesse (opcional)</label>
+            <select class="select" id="mem-cell" name="cellInterest">
+              <option value="">Ainda não participo de célula</option>
+              ${cellOptions}
+            </select>
+          </div>
+          <div class="field field-full">
+            <label class="label" for="mem-notes">Observações (opcional)</label>
+            <textarea class="textarea" id="mem-notes" name="notes" placeholder="Conte brevemente sobre sua caminhada ou dúvidas"></textarea>
+          </div>
+          <div class="field-full">
+            <button type="submit" class="btn btn-primary">
+              ${icon('userPlus', 15)}
+              <span>Enviar solicitação</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      ${renderPixCard()}
+    `;
+  }
+
+  // Início (Visitante / Membro) — banner paisagem (16:9) com vídeo simulado de culto festivo
+  const nextActivity = [...appState.activities]
+    .filter((a) => a.status === 'futura')
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+  const totalFixed = scopedCells.reduce((sum, c) => sum + Number(c.fixedMembers || 0), 0);
+  const customVideoUrl = String(appState.church.bannerVideoUrl || '').trim();
+
+  return `
+    <section class="video-banner ${ui.bannerPlaying ? 'is-playing' : ''} editorial-enter" aria-label="Banner em vídeo do culto festivo">
+      ${
+        customVideoUrl
+          ? `<video
+              id="hero-banner-video"
+              class="video-banner-media"
+              src="${escapeHtml(customVideoUrl)}"
+              poster="${escapeHtml(EDITORIAL_IMAGES.festiveBanner)}"
+              autoplay
+              loop
+              muted
+              playsinline
+            ></video>`
+          : `<img
+              class="video-banner-media video-banner-media-sim"
+              src="${escapeHtml(EDITORIAL_IMAGES.festiveBanner)}"
+              alt="Culto festivo da ${escapeHtml(appState.church.name)}"
+              referrerPolicy="no-referrer"
+            />`
+      }
+      <div class="video-banner-scrim"></div>
+      <div class="video-banner-content">
+        <h1 class="video-banner-title">${escapeHtml(appState.church.name)}</h1>
+        <div class="video-banner-actions">
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary" data-action="go-tab" data-tab="celulas">
+              ${icon('users', 16)}
+              <span>Encontrar célula</span>
+            </button>
+            <button type="button" class="btn btn-outline" style="background:rgba(255,255,255,0.92);" data-action="go-tab" data-tab="membresia">
+              ${icon('userPlus', 16)}
+              <span>Solicitar membresia</span>
+            </button>
+          </div>
+          <button type="button" class="video-play-btn" data-action="toggle-banner-play" aria-label="${ui.bannerPlaying ? 'Pausar prévia' : 'Reproduzir prévia'}">
+            ${icon(ui.bannerPlaying ? 'pause' : 'play', 14)}
+            <span>${ui.bannerPlaying ? 'Pausar' : 'Reproduzir'}</span>
+          </button>
+        </div>
+      </div>
+      <div class="video-progress-track" aria-hidden="true">
+        <div class="video-progress-fill"></div>
+      </div>
+    </section>
+
+    <div class="stats-grid stats-grid-3 editorial-enter">
+      <div class="stat-card">
+        <span class="stat-label">Células ativas</span>
+        <span class="stat-value">${scopedCells.length}</span>
+        <span class="stat-note">${lockedSector ? `Setor ${escapeHtml(lockedSector)}` : 'Setores Azul, Verde e Vermelho'}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Membros em células</span>
+        <span class="stat-value">${totalFixed}</span>
+        <span class="stat-note">${lockedSector ? `Escopo: Setor ${escapeHtml(lockedSector)}` : 'Referência inicial (~150)'}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Próximas atividades</span>
+        <span class="stat-value">${appState.activities.filter((a) => a.status === 'futura').length}</span>
+        <span class="stat-note">${nextActivity ? escapeHtml(formatDateBR(nextActivity.date)) : 'Sem agenda'}</span>
+      </div>
+    </div>
+
+    <div class="grid-2 editorial-enter">
+      <section class="card stack-md">
+        <div>
+          <h2 class="card-title">Próxima atividade</h2>
+        </div>
+        ${
+          nextActivity
+            ? `
+          <div class="media-frame" style="aspect-ratio:16/9;">
+            ${renderMediaImg(getActivityEditorialImage(nextActivity, 0), nextActivity.title)}
+          </div>
+          <div class="stack-sm" style="gap:4px;">
+            <strong style="font-size:16px; color:var(--text-primary);">${escapeHtml(nextActivity.title)}</strong>
+            <div class="meta-inline">
+              <span>${escapeHtml(formatDateBR(nextActivity.date))} às ${escapeHtml(nextActivity.time)}</span>
+              <span aria-hidden="true">·</span>
+              <span>${escapeHtml(nextActivity.location)}</span>
+            </div>
+            <p style="margin:4px 0 0; font-size:13px; color:var(--text-secondary);">${escapeHtml(nextActivity.description)}</p>
+          </div>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-outline btn-sm" data-action="go-tab" data-tab="atividades">
+              ${icon('calendar', 14)}
+              <span>Ver todas as atividades</span>
+            </button>
+          </div>
+        `
+            : `<p style="margin:0; font-size:14px; color:var(--text-muted);">Nenhuma atividade futura cadastrada.</p>`
+        }
+      </section>
+
+      <section class="card stack-md">
+        <div>
+          <h2 class="card-title">Vida em célula</h2>
+        </div>
+        <div class="media-frame" style="aspect-ratio:16/9;">
+          ${renderMediaImg(EDITORIAL_IMAGES.cellLivingRoom, 'Encontro em célula nos lares')}
+        </div>
+        <p style="margin:0; font-size:14px; color:var(--text-secondary); line-height:1.55;">
+          Encontros semanais nos lares para comunhão, estudo bíblico e cuidado mútuo. Busque pelo bairro ou setor mais próximo.
+        </p>
+        <div class="row-wrap">
+          <button type="button" class="btn btn-green btn-sm" data-action="go-tab" data-tab="celulas">
+            ${icon('search', 14)}
+            <span>Buscar por bairro ou setor</span>
+          </button>
+        </div>
+      </section>
+    </div>
+
+    ${renderPixCard()}
+  `;
+}
+
+function renderLider() {
+  if (ui.tab === 'atividades') return renderActivitiesView(false);
+
+  const scopedCells = getScopedCells();
+  const currentCell =
+    scopedCells.find((c) => c.id === ui.leaderCellId) || scopedCells[0] || null;
+  if (currentCell) ui.leaderCellId = currentCell.id;
+
+  if (!currentCell) {
+    return `<div class="card empty-state">${icon('users', 24)}<span>Nenhuma célula cadastrada neste escopo.</span></div>`;
+  }
+
+  const summary = getCellSummary(currentCell);
+  const meetingsDesc = [...getSortedMeetings(currentCell)].reverse();
+
+  return `
+    <div class="page-header">
+      <div class="page-header-row">
+        <h1 class="page-title">Minha célula</h1>
+        <div class="field" style="min-width:220px;">
+          <label class="sr-only" for="leader-cell-select">Selecionar célula do líder</label>
+          <select class="select" id="leader-cell-select">
+            ${scopedCells
+              .map(
+                (c) =>
+                  `<option value="${escapeHtml(c.id)}" ${c.id === currentCell.id ? 'selected' : ''}>${escapeHtml(c.name)} — Setor ${escapeHtml(c.sector)}</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+      </div>
+    </div>
+
+    ${renderCellCard(currentCell, { showAlerts: true, showActions: false })}
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('plus', 16)} Registrar encontro semanal</span>
+          <span class="summary-sub">Atualiza automaticamente os alertas de multiplicação e queda de frequência</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        <form id="form-meeting" class="form-grid form-grid-3" style="padding-top:14px;">
+          <div class="field">
+            <label class="label" for="mtg-date">Data do encontro</label>
+            <input class="input" id="mtg-date" name="date" type="date" required value="${escapeHtml(todayIso())}" />
+          </div>
+          <div class="field">
+            <label class="label" for="mtg-fixed">Membros fixos</label>
+            <input class="input tabular" id="mtg-fixed" name="fixedMembers" type="number" min="1" required value="${escapeHtml(currentCell.fixedMembers)}" />
+            <span class="field-hint">Alerta a partir de ${ALERT_RULES.MULTIPLICATION_THRESHOLD} fixos</span>
+          </div>
+          <div class="field">
+            <label class="label" for="mtg-present">Presentes</label>
+            <input class="input tabular" id="mtg-present" name="present" type="number" min="0" required placeholder="${summary.latestPresent !== null ? escapeHtml(summary.latestPresent) : '0'}" />
+            <span class="field-hint">Alerta se queda &ge; 30%</span>
+          </div>
+          <div class="field field-full">
+            <label class="label" for="mtg-notes">Observação (opcional)</label>
+            <input class="input" id="mtg-notes" name="notes" placeholder="Visitantes, motivos de ausência ou recados para o supervisor" />
+          </div>
+          <div class="field-full">
+            <button type="submit" class="btn btn-primary">
+              ${icon('check', 15)}
+              <span>Salvar encontro</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </details>
+
+    <details class="collapsible">
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('clock', 16)} Histórico de encontros</span>
+          <span class="summary-sub">${meetingsDesc.length} encontro(s) registrado(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        ${
+          meetingsDesc.length > 0
+            ? `
+          <div class="table-wrap" style="padding-top:10px;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Data</th>
+                  <th class="num">Fixos</th>
+                  <th class="num">Presentes</th>
+                  <th>Observação</th>
+                  <th class="num">Ação</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${meetingsDesc
+                  .map((m) => {
+                    const isConfirming = ui.confirmDelete?.type === 'mtg' && ui.confirmDelete?.id === m.id;
+                    return `
+                      <tr>
+                        <td class="tabular">${escapeHtml(formatDateBR(m.date))}</td>
+                        <td class="num">${escapeHtml(m.fixedMembers)}</td>
+                        <td class="num">${escapeHtml(m.present)}</td>
+                        <td style="color:var(--text-secondary);">${escapeHtml(m.notes || '—')}</td>
+                        <td class="num">
+                          ${
+                            isConfirming
+                              ? `<div class="row-wrap" style="justify-content:flex-end;">
+                                  <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                                  <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>
+                                </div>`
+                              : `<button type="button" class="btn btn-ghost btn-sm" data-action="ask-delete" data-type="mtg" data-id="${escapeHtml(m.id)}" aria-label="Excluir encontro">
+                                  ${icon('trash', 15)}
+                                </button>`
+                          }
+                        </td>
+                      </tr>
+                    `;
+                  })
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        `
+            : `<div class="empty-state">${icon('clock', 24)}<span>Nenhum encontro registrado ainda.</span></div>`
+        }
+      </div>
+    </details>
+  `;
+}
+
+function renderSupervisor() {
+  if (ui.tab === 'atividades') return renderActivitiesView(false);
+
+  const lockedSector = getLockedSector();
+  const scopedCells = getScopedCells();
+  const effectiveSector = lockedSector || ui.supervisorSector;
+  const sectorCells = lockedSector
+    ? scopedCells
+    : effectiveSector === 'Todos'
+      ? scopedCells
+      : scopedCells.filter((c) => c.sector === effectiveSector);
+  const sectorAlerts = collectAllAlerts(sectorCells);
+  const totalFixed = sectorCells.reduce((sum, c) => sum + Number(c.fixedMembers || 0), 0);
+  const totalLatestPresent = sectorCells.reduce((sum, c) => {
+    const s = getCellSummary(c);
+    return sum + (s.latestPresent || 0);
+  }, 0);
+
+  const sectorFilterBar = `
+    <div class="filter-bar">
+      ${
+        lockedSector
+          ? `<div class="row-wrap" style="gap:8px; align-items:center;" aria-label="Setor atribuído">
+              ${icon('lock', 14)}
+              ${sectorBadge(lockedSector)}
+            </div>`
+          : `<div class="segmented" role="tablist" aria-label="Filtrar por setor">
+              ${SECTORS.map((sec) => {
+                const activeClass = effectiveSector === sec ? `is-active-${sec.toLowerCase()}` : '';
+                return `<button type="button" class="seg-btn ${activeClass}" data-action="filter-supervisor-sector" data-value="${escapeHtml(sec)}">Setor ${escapeHtml(sec)}</button>`;
+              }).join('')}
+              <button type="button" class="seg-btn ${effectiveSector === 'Todos' ? 'is-active' : ''}" data-action="filter-supervisor-sector" data-value="Todos">Todos</button>
+            </div>`
+      }
+      ${
+        ui.tab === 'setor'
+          ? `<button type="button" class="btn ${ui.supervisorOnlyAlerts ? 'btn-primary' : 'btn-outline'} btn-sm" data-action="toggle-supervisor-alerts">
+              ${icon('alertTriangle', 14)}
+              <span>${ui.supervisorOnlyAlerts ? 'Mostrando apenas alertas' : 'Filtrar com alertas'}</span>
+            </button>`
+          : ''
+      }
+    </div>
+  `;
+
+  if (ui.tab === 'alertas') {
+    return `
+      <div class="page-header">
+        <h1 class="page-title">Alertas</h1>
+      </div>
+      <section class="card">${sectorFilterBar}</section>
+      <section class="card stack-sm">
+        ${
+          sectorAlerts.length > 0
+            ? sectorAlerts
+                .map(
+                  (a) => `
+                <div class="alert-strip ${a.type === 'queda' ? 'alert-strip-drop' : 'alert-strip-mult'}" role="status">
+                  <span class="alert-icon">${icon(a.type === 'queda' ? 'trendingDown' : 'trendingUp', 16)}</span>
+                  <div style="flex:1; min-width:0;">
+                    <div class="row-between" style="margin-bottom:2px;">
+                      <span class="alert-label">${escapeHtml(a.cellName)} · ${escapeHtml(a.label)}</span>
+                      ${sectorBadge(a.sector)}
+                    </div>
+                    <div>${escapeHtml(a.detail)}</div>
+                    <div class="meta-inline" style="margin-top:4px; color:inherit; opacity:0.85;">
+                      <span>${escapeHtml(a.neighborhood)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>${escapeHtml(a.leaderName)}</span>
+                    </div>
+                  </div>
+                </div>
+              `
+                )
+                .join('')
+            : `<div class="empty-state">${icon('check', 24)}<span>Nenhum alerta automático ativo neste setor.</span></div>`
+        }
+      </section>
+    `;
+  }
+
+  const displayedCells = ui.supervisorOnlyAlerts
+    ? sectorCells.filter((c) => getCellSummary(c).alerts.length > 0)
+    : sectorCells;
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Setores</h1>
+    </div>
+
+    <section class="card">${sectorFilterBar}</section>
+
+    <div class="stats-grid stats-grid-4">
+      <div class="stat-card">
+        <span class="stat-label">Células</span>
+        <span class="stat-value">${sectorCells.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Membros fixos</span>
+        <span class="stat-value">${totalFixed}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Última presença</span>
+        <span class="stat-value">${totalLatestPresent}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Alertas ativos</span>
+        <span class="stat-value">${sectorAlerts.length}</span>
+      </div>
+    </div>
+
+    <section class="card">
+      ${
+        displayedCells.length > 0
+          ? `
+        <div class="table-wrap">
+          <table class="data-table monitor-table">
+            <thead>
+              <tr>
+                <th>Célula</th>
+                <th>Setor</th>
+                <th>Bairro</th>
+                <th>Líder</th>
+                <th class="num">Fixos</th>
+                <th class="num">Anterior</th>
+                <th class="num">Última</th>
+                <th>Alertas</th>
+                <th class="num">Contato</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${displayedCells
+                .map((c) => {
+                  const s = getCellSummary(c);
+                  const rowAlertClass = s.hasDrop ? 'row-alert-drop' : s.hasMultiplication ? 'row-alert-mult' : '';
+                  const waUrl = buildWhatsAppUrl(
+                    c.leaderPhone,
+                    `Olá ${c.leaderName}, acompanhamento da ${c.name} (${c.sector}) pelo IBVE Sistema.`
+                  );
+                  const alertTags =
+                    s.alerts.length > 0
+                      ? s.alerts
+                          .map((a) =>
+                            a.type === 'queda'
+                              ? `<span class="inline-alert-tag inline-alert-tag-drop">Queda ${escapeHtml(a.dropPercent)}%</span>`
+                              : `<span class="inline-alert-tag inline-alert-tag-mult">Multiplicação</span>`
+                          )
+                          .join(' ')
+                      : '<span style="color:var(--text-muted); font-size:12px;">Normal</span>';
+                  return `
+                    <tr class="${rowAlertClass}">
+                      <td><strong style="font-weight:600;">${escapeHtml(c.name)}</strong></td>
+                      <td>${sectorBadge(c.sector)}</td>
+                      <td style="color:var(--text-secondary);">${escapeHtml(c.neighborhood)}</td>
+                      <td style="color:var(--text-secondary);">${escapeHtml(c.leaderName)}</td>
+                      <td class="num">${escapeHtml(c.fixedMembers)}</td>
+                      <td class="num">${s.previousPresent !== null ? escapeHtml(s.previousPresent) : '—'}</td>
+                      <td class="num"><strong>${s.latestPresent !== null ? escapeHtml(s.latestPresent) : '—'}</strong></td>
+                      <td><div class="row-wrap" style="gap:4px;">${alertTags}</div></td>
+                      <td class="num">
+                        <a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm" aria-label="WhatsApp de ${escapeHtml(c.leaderName)}">
+                          ${icon('message', 14)}
+                        </a>
+                      </td>
+                    </tr>
+                  `;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `
+          : `<div class="empty-state">${icon('check', 24)}<span>Nenhuma célula com alerta ativo neste filtro.</span></div>`
+      }
+    </section>
+  `;
+}
+
+function renderAdminConfig() {
+  const syncStatus = getSyncStatus();
+  const isConfirmingReset = ui.confirmDelete?.type === 'reset';
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Configurações</h1>
+    </div>
+
+    <!-- Logo Oficial -->
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('image', 16)} Logo oficial da IBVE</span>
+          <span class="summary-sub">${appState.church.logoDataUrl ? 'Logo personalizada ativa' : 'Emblema provisório ativo'}</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        <div class="row-between" style="padding-top:14px;">
+          <div class="row-wrap" style="gap:14px;">
+            <div class="logo-preview-box">${getLogoMarkup(42)}</div>
+            <div class="stack-sm" style="gap:2px;">
+              <strong style="font-size:14px;">Slot oficial da marca</strong>
+              <span class="field-hint">Envie uma imagem PNG, JPG ou WebP e ajuste o recorte quadrado.</span>
+            </div>
+          </div>
+          <div class="row-wrap">
+            <input type="file" id="logo-file-input" class="file-input-hidden" accept="image/*" />
+            <label for="logo-file-input" class="btn btn-primary btn-sm" style="cursor:pointer;">
+              ${icon('upload', 14)}
+              <span>Enviar e recortar</span>
+            </label>
+            ${
+              appState.church.logoDataUrl
+                ? `<button type="button" class="btn btn-outline btn-sm" data-action="remove-logo">
+                    ${icon('trash', 14)}
+                    <span>Remover</span>
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- Permissões por e-mail (efeito cascata) -->
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('mail', 16)} Permissões por e-mail (cascata)</span>
+          <span class="summary-sub">${(appState.emailPermissions || []).length} e-mail(s) configurado(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <p class="field-hint" style="margin:0;">
+          O e-mail define o papel máximo; no topo, o seletor exibirá apenas esse nível e os inferiores. Para <strong>Supervisor</strong>, vincular o setor é obrigatório e restringe toda a cascata.
+        </p>
+        <form id="form-permission" class="form-grid form-grid-3">
+          <div class="field">
+            <label class="label" for="perm-email">E-mail</label>
+            <input class="input" id="perm-email" name="email" type="email" required placeholder="nome@ibve.org.br" />
+          </div>
+          <div class="field">
+            <label class="label" for="perm-role">Papel base</label>
+            <select class="select" id="perm-role" name="baseRole">
+              ${ROLES.map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" id="perm-sector-wrap" style="display:none;">
+            <label class="label" for="perm-sector">Setor do Supervisor</label>
+            <select class="select" id="perm-sector" name="sector" disabled>
+              <option value="">Selecione o setor</option>
+              ${SECTORS.map((sec) => `<option value="${escapeHtml(sec)}">Setor ${escapeHtml(sec)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field-full">
+            <button type="submit" class="btn btn-primary btn-sm">
+              ${icon('check', 14)}
+              <span>Salvar permissão</span>
+            </button>
+          </div>
+        </form>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>E-mail</th>
+                <th>Papel base</th>
+                <th>Setor</th>
+                <th class="num">Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(appState.emailPermissions || [])
+                .map((perm) => {
+                  const roleObj = ROLES.find((r) => r.id === perm.baseRole);
+                  const sectorCell =
+                    perm.baseRole === 'supervisor' && perm.sector
+                      ? sectorBadge(perm.sector)
+                      : '<span style="color:var(--text-muted); font-size:12px;">—</span>';
+                  return `
+                    <tr>
+                      <td class="mono" style="font-size:12px;">${escapeHtml(perm.email)}</td>
+                      <td>${escapeHtml(roleObj ? roleObj.label : perm.baseRole)}</td>
+                      <td>${sectorCell}</td>
+                      <td class="num">
+                        <div class="row-wrap" style="justify-content:flex-end; gap:6px;">
+                          <button type="button" class="btn btn-outline btn-sm" data-action="test-email" data-email="${escapeHtml(perm.email)}">
+                            Testar
+                          </button>
+                          <button type="button" class="btn btn-ghost btn-sm" data-action="delete-permission" data-id="${escapeHtml(perm.id)}" aria-label="Remover permissão">
+                            ${icon('trash', 14)}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  `;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
+    <!-- Banner de vídeo e Inspire School (mídia futura) -->
+    <details class="collapsible">
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('play', 16)} Banner em vídeo e Inspire School</span>
+          <span class="summary-sub">Slots substituíveis para vídeo de culto e embed do YouTube</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        <form id="form-media-slots" class="form-grid" style="padding-top:14px;">
+          <div class="field">
+            <label class="label" for="media-banner-url">URL de vídeo MP4/WebM para o banner (opcional)</label>
+            <input class="input mono" id="media-banner-url" name="bannerVideoUrl" type="url" value="${escapeHtml(appState.church.bannerVideoUrl || '')}" placeholder="https://.../culto-festivo.mp4" />
+            <span class="field-hint">Deixe em branco para manter a prévia simulada do culto festivo.</span>
+          </div>
+          <div class="field">
+            <label class="label" for="media-yt-url">Link do YouTube para a Inspire School (opcional)</label>
+            <input class="input mono" id="media-yt-url" name="youtubeUrl" type="url" value="${escapeHtml(appState.inspireSchool?.youtubeUrl || '')}" placeholder="https://www.youtube.com/watch?v=..." />
+            <span class="field-hint">O link é convertido automaticamente em embed seguro (youtube-nocookie).</span>
+          </div>
+          <div>
+            <button type="submit" class="btn btn-primary btn-sm">
+              ${icon('check', 14)}
+              <span>Salvar links de mídia</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </details>
+
+    <!-- Chave Pix -->
+    <details class="collapsible">
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('wallet', 16)} Dados de Pix</span>
+          <span class="summary-sub">Chave atual: ${escapeHtml(appState.church.pixKey)}</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        <form id="form-pix" class="form-grid form-grid-2" style="padding-top:14px;">
+          <div class="field">
+            <label class="label" for="pix-key">Chave Pix</label>
+            <input class="input mono" id="pix-key" name="pixKey" required value="${escapeHtml(appState.church.pixKey)}" />
+          </div>
+          <div class="field">
+            <label class="label" for="pix-type">Tipo de chave</label>
+            <select class="select" id="pix-type" name="pixKeyType">
+              ${['E-mail', 'CNPJ', 'Telefone', 'Chave aleatória']
+                .map((t) => `<option value="${escapeHtml(t)}" ${appState.church.pixKeyType === t ? 'selected' : ''}>${escapeHtml(t)}</option>`)
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="pix-holder">Titular</label>
+            <input class="input" id="pix-holder" name="pixHolder" required value="${escapeHtml(appState.church.pixHolder)}" />
+          </div>
+          <div class="field">
+            <label class="label" for="pix-bank">Instituição / Banco</label>
+            <input class="input" id="pix-bank" name="pixBank" value="${escapeHtml(appState.church.pixBank)}" />
+          </div>
+          <div class="field-full">
+            <button type="submit" class="btn btn-primary btn-sm">
+              ${icon('check', 14)}
+              <span>Salvar dados de Pix</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </details>
+
+    <!-- Gestão de Células -->
+    <details class="collapsible">
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('users', 16)} Gestão de células e líderes</span>
+          <span class="summary-sub">${appState.cells.length} células cadastradas nos 3 setores</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="row-between">
+          <span class="field-hint">Inclua, edite ou remova células e atualize contatos dos líderes.</span>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-new-cell">
+            ${icon('plus', 14)}
+            <span>Nova célula</span>
+          </button>
+        </div>
+        <div class="grid-2">
+          ${appState.cells.map((c) => renderCellCard(c, { showAlerts: true, showWhatsApp: false, showManage: true })).join('')}
+        </div>
+      </div>
+    </details>
+
+    <!-- Backup e Restauração .JSON -->
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('database', 16)} Backup e restauração (.json)</span>
+          <span class="summary-sub">Exporte ou restaure todos os dados salvos em localStorage</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="row-wrap">
+          <button type="button" class="btn btn-primary btn-sm" data-action="export-backup">
+            ${icon('download', 14)}
+            <span>Baixar backup .json</span>
+          </button>
+          <input type="file" id="backup-file-input" class="file-input-hidden" accept="application/json,.json" />
+          <label for="backup-file-input" class="btn btn-outline btn-sm" style="cursor:pointer;">
+            ${icon('upload', 14)}
+            <span>Restaurar .json</span>
+          </label>
+          <button type="button" class="btn btn-danger btn-sm" data-action="ask-delete" data-type="reset" data-id="seed">
+            ${icon('refresh', 14)}
+            <span>Restaurar dados iniciais</span>
+          </button>
+        </div>
+        ${
+          isConfirmingReset
+            ? `<div class="inline-confirm">
+                <span>Substituir os dados atuais pelos dados iniciais de exemplo?</span>
+                <div class="row-wrap">
+                  <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                  <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
+                </div>
+              </div>`
+            : ''
+        }
+        <p class="field-hint" style="margin:0;">
+          Camada futura (${escapeHtml(syncStatus.label)}): ${escapeHtml(syncStatus.description)}
+        </p>
+      </div>
+    </details>
+
+    <!-- Pendências de levantamento -->
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('clipboard', 16)} Pendências de levantamento</span>
+          <span class="summary-sub">Itens anotados para confirmação com a liderança</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body" style="padding-top:14px;">
+        <ul class="pending-list">
+          ${appState.pendingSurvey
+            .map(
+              (item) => `
+            <li class="pending-item">
+              <label style="display:flex; align-items:flex-start; gap:10px; cursor:pointer;">
+                <input type="checkbox" data-action="toggle-pending" data-id="${escapeHtml(item.id)}" ${item.resolved ? 'checked' : ''} style="margin-top:3px; width:16px; height:16px; accent-color:var(--brand-green);" />
+                <span style="${item.resolved ? 'text-decoration:line-through; color:var(--text-muted);' : ''}">${escapeHtml(item.text)}</span>
+              </label>
+            </li>
+          `
+            )
+            .join('')}
+        </ul>
+      </div>
+    </details>
+  `;
+}
+
+function renderAdmin() {
+  if (ui.tab === 'atividades') return renderActivitiesView(true);
+  if (ui.tab === 'membresia') return renderMembershipQueue(true);
+  if (ui.tab === 'config') return renderAdminConfig();
+  return renderFinanceView(true);
+}
+
+function renderPastor() {
+  if (ui.tab === 'membresia') return renderMembershipQueue(true);
+  if (ui.tab === 'financeiro') return renderFinanceView(false);
+  if (ui.tab === 'atividades') return renderActivitiesView(false);
+
+  const allAlerts = collectAllAlerts(appState.cells);
+  const totalFixed = appState.cells.reduce((sum, c) => sum + Number(c.fixedMembers || 0), 0);
+  const totalPresent = appState.cells.reduce((sum, c) => sum + (getCellSummary(c).latestPresent || 0), 0);
+  const pendingMembership = appState.membershipRequests.filter((r) => r.status === 'pendente').length;
+  const maxMembers = Math.max(
+    1,
+    ...SECTORS.map((sec) =>
+      appState.cells.filter((c) => c.sector === sec).reduce((s, c) => s + Number(c.fixedMembers || 0), 0)
+    )
+  );
+  const totals = computeFinanceTotals(appState.financeTransactions);
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Visão geral</h1>
+    </div>
+
+    <div class="stats-grid stats-grid-4">
+      <div class="stat-card">
+        <span class="stat-label">Membros em células</span>
+        <span class="stat-value">${totalFixed}</span>
+        <span class="stat-note">Meta de referência: ~150</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Última presença total</span>
+        <span class="stat-value">${totalPresent}</span>
+        <span class="stat-note">${appState.cells.length} células ativas</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Alertas consolidados</span>
+        <span class="stat-value">${allAlerts.length}</span>
+        <span class="stat-note">${allAlerts.filter((a) => a.type === 'queda').length} queda(s) · ${allAlerts.filter((a) => a.type === 'multiplicacao').length} multiplicação(ões)</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Saldo (leitura)</span>
+        <span class="stat-value stat-value-sm mono ${totals.balance >= 0 ? 'stat-blue' : 'stat-danger'}">${escapeHtml(formatBRL(totals.balance))}</span>
+        <span class="stat-note">${pendingMembership} membresia(s) pendente(s)</span>
+      </div>
+    </div>
+
+    <section class="grid-3">
+      ${SECTORS.map((sec) => {
+        const list = appState.cells.filter((c) => c.sector === sec);
+        const fixed = list.reduce((s, c) => s + Number(c.fixedMembers || 0), 0);
+        const present = list.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0);
+        const alerts = collectAllAlerts(list);
+        const pct = Math.round((fixed / maxMembers) * 100);
+        return `
+          <article class="card stack-md">
+            <div class="row-between">
+              ${sectorBadge(sec)}
+              <span class="meta-inline">${list.length} célula(s)</span>
+            </div>
+            <div class="stack-sm" style="gap:6px;">
+              <div class="row-between">
+                <span style="font-size:13px; color:var(--text-secondary);">Membros fixos</span>
+                <strong class="tabular" style="font-size:18px;">${fixed}</strong>
+              </div>
+              <div class="bar-track">
+                <div class="bar-fill bar-${escapeHtml(sec.toLowerCase())}" style="width:${pct}%;"></div>
+              </div>
+            </div>
+            <div class="meta-inline">
+              <span>Última presença: ${present}</span>
+              <span aria-hidden="true">·</span>
+              <span>${alerts.length} alerta(s)</span>
+            </div>
+          </article>
+        `;
+      }).join('')}
+    </section>
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('alertTriangle', 16)} Alertas consolidados</span>
+          <span class="summary-sub">${allAlerts.length} ocorrência(s) em todos os setores</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-sm" style="padding-top:14px;">
+        ${
+          allAlerts.length > 0
+            ? allAlerts
+                .map(
+                  (a) => `
+                <div class="alert-strip ${a.type === 'queda' ? 'alert-strip-drop' : 'alert-strip-mult'}" role="status">
+                  <span class="alert-icon">${icon(a.type === 'queda' ? 'trendingDown' : 'trendingUp', 16)}</span>
+                  <div style="flex:1; min-width:0;">
+                    <div class="row-between" style="margin-bottom:2px;">
+                      <span class="alert-label">${escapeHtml(a.cellName)} · ${escapeHtml(a.label)}</span>
+                      ${sectorBadge(a.sector)}
+                    </div>
+                    <div>${escapeHtml(a.detail)}</div>
+                    <div class="meta-inline" style="margin-top:4px; color:inherit; opacity:0.85;">
+                      <span>${escapeHtml(a.neighborhood)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Líder: ${escapeHtml(a.leaderName)}</span>
+                    </div>
+                  </div>
+                </div>
+              `
+                )
+                .join('')
+            : `<div class="empty-state">${icon('check', 24)}<span>Nenhum alerta ativo no momento.</span></div>`
+        }
+      </div>
+    </details>
+  `;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Modais (Decisão de membresia, Editar/Nova célula, Recorte de Logo)         */
+/* -------------------------------------------------------------------------- */
+
+function closeModal() {
+  ui.modal = null;
+  ui.cropper = null;
+  const modalRoot = document.getElementById('modal-root');
+  if (modalRoot) modalRoot.innerHTML = '';
+}
+
+function renderModal() {
+  const modalRoot = document.getElementById('modal-root');
+  if (!modalRoot) return;
+  if (!ui.modal) {
+    modalRoot.innerHTML = '';
+    return;
+  }
+
+  if (ui.modal.type === 'decision') {
+    const req = appState.membershipRequests.find((r) => r.id === ui.modal.id);
+    if (!req) return closeModal();
+    const isApprove = ui.modal.decision === 'aprovada';
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-decision">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-decision">${isApprove ? 'Aprovar solicitação' : 'Recusar solicitação'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <p style="margin:0; font-size:14px; color:var(--text-secondary);">
+            Solicitante: <strong style="color:var(--text-primary);">${escapeHtml(req.fullName)}</strong> (${escapeHtml(req.reason)}).
+          </p>
+          <form id="form-decision" class="stack-md">
+            <div class="field">
+              <label class="label" for="dec-note">Observação / parecer (opcional)</label>
+              <textarea class="textarea" id="dec-note" name="decisionNote" placeholder="Ex.: Aprovada para recepção no próximo culto.">${escapeHtml(req.decisionNote || '')}</textarea>
+            </div>
+            <div class="row-wrap" style="justify-content:flex-end;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="submit" class="btn ${isApprove ? 'btn-green' : 'btn-danger'}">
+                ${isApprove ? 'Confirmar aprovação' : 'Confirmar recusa'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'cell') {
+    const existing = ui.modal.id ? appState.cells.find((c) => c.id === ui.modal.id) : null;
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-cell">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-cell">${existing ? 'Editar célula' : 'Nova célula'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-cell" class="form-grid form-grid-2">
+            <div class="field">
+              <label class="label" for="cell-name">Nome da célula</label>
+              <input class="input" id="cell-name" name="name" required value="${escapeHtml(existing?.name || '')}" placeholder="Ex.: Célula Vida" />
+            </div>
+            <div class="field">
+              <label class="label" for="cell-sector">Setor</label>
+              <select class="select" id="cell-sector" name="sector">
+                ${SECTORS.map((s) => `<option value="${escapeHtml(s)}" ${existing?.sector === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label class="label" for="cell-neighborhood">Bairro</label>
+              <input class="input" id="cell-neighborhood" name="neighborhood" required value="${escapeHtml(existing?.neighborhood || '')}" />
+            </div>
+            <div class="field">
+              <label class="label" for="cell-fixed">Membros fixos</label>
+              <input class="input tabular" id="cell-fixed" name="fixedMembers" type="number" min="1" required value="${escapeHtml(existing?.fixedMembers ?? 10)}" />
+            </div>
+            <div class="field field-full">
+              <label class="label" for="cell-address">Endereço</label>
+              <input class="input" id="cell-address" name="address" required value="${escapeHtml(existing?.address || '')}" />
+            </div>
+            <div class="field">
+              <label class="label" for="cell-schedule">Dia e horário</label>
+              <input class="input" id="cell-schedule" name="schedule" required value="${escapeHtml(existing?.schedule || '')}" placeholder="Ex.: Quinta-feira, 20h00" />
+            </div>
+            <div class="field">
+              <label class="label" for="cell-leader">Nome do líder</label>
+              <input class="input" id="cell-leader" name="leaderName" required value="${escapeHtml(existing?.leaderName || '')}" />
+            </div>
+            <div class="field field-full">
+              <label class="label" for="cell-phone">WhatsApp do líder (com DDD)</label>
+              <input class="input mono" id="cell-phone" name="leaderPhone" required value="${escapeHtml(existing?.leaderPhone || '')}" placeholder="5511999999999" />
+            </div>
+            <div class="field-full row-wrap" style="justify-content:flex-end;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="submit" class="btn btn-primary">${existing ? 'Salvar alterações' : 'Criar célula'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'cropper' && ui.cropper) {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-crop">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-crop">Ajustar recorte da logo</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <p class="field-hint" style="margin:0;">Arraste a imagem para centralizar e use o controle abaixo para ajustar o zoom.</p>
+          <div class="cropper-stage" id="cropper-stage">
+            <canvas id="cropper-canvas" width="240" height="240"></canvas>
+          </div>
+          <div class="field">
+            <label class="label" for="cropper-zoom">Zoom</label>
+            <input class="range-input" id="cropper-zoom" type="range" min="1" max="3" step="0.02" value="${escapeHtml(ui.cropper.zoom)}" />
+          </div>
+          <div class="row-wrap" style="justify-content:flex-end;">
+            <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+            <button type="button" class="btn btn-primary" data-action="save-cropped-logo">
+              ${icon('check', 15)}
+              <span>Aplicar logo</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+    initCropperCanvas();
+  }
+}
+
+function initCropperCanvas() {
+  const canvas = document.getElementById('cropper-canvas');
+  const stage = document.getElementById('cropper-stage');
+  const zoomInput = document.getElementById('cropper-zoom');
+  if (!canvas || !stage || !ui.cropper) return;
+
+  const ctx = canvas.getContext('2d');
+  const img = ui.cropper.img;
+
+  const draw = () => {
+    const size = canvas.width;
+    ctx.clearRect(0, 0, size, size);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, size, size);
+
+    const baseScale = Math.max(size / img.width, size / img.height);
+    const scale = baseScale * ui.cropper.zoom;
+    const drawW = img.width * scale;
+    const drawH = img.height * scale;
+    const x = (size - drawW) / 2 + ui.cropper.offsetX;
+    const y = (size - drawH) / 2 + ui.cropper.offsetY;
+    ctx.drawImage(img, x, y, drawW, drawH);
+  };
+
+  draw();
+
+  if (zoomInput) {
+    zoomInput.addEventListener('input', (e) => {
+      ui.cropper.zoom = Number(e.target.value || 1);
+      draw();
+    });
+  }
+
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+
+  const onDown = (e) => {
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    stage.setPointerCapture?.(e.pointerId);
+  };
+  const onMove = (e) => {
+    if (!dragging || !ui.cropper) return;
+    ui.cropper.offsetX += e.clientX - lastX;
+    ui.cropper.offsetY += e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    draw();
+  };
+  const onUp = () => {
+    dragging = false;
+  };
+
+  stage.addEventListener('pointerdown', onDown);
+  stage.addEventListener('pointermove', onMove);
+  stage.addEventListener('pointerup', onUp);
+  stage.addEventListener('pointercancel', onUp);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Renderização principal                                                     */
+/* -------------------------------------------------------------------------- */
+
+function getRoleNavCount(tabId) {
+  if (tabId === 'membresia' && (ui.role === 'admin' || ui.role === 'pastor')) {
+    const p = appState.membershipRequests.filter((r) => r.status === 'pendente').length;
+    return p > 0 ? String(p) : '';
+  }
+  if (tabId === 'alertas' && ui.role === 'supervisor') {
+    const lockedSector = getLockedSector();
+    const scopedCells = getScopedCells();
+    const cells = lockedSector
+      ? scopedCells
+      : ui.supervisorSector === 'Todos'
+        ? scopedCells
+        : scopedCells.filter((c) => c.sector === ui.supervisorSector);
+    const count = collectAllAlerts(cells).length;
+    return count > 0 ? String(count) : '';
+  }
+  return '';
+}
+
+function renderMainContent() {
+  if (ui.tab === 'inspire-school') return renderInspireSchoolView();
+  if (ui.role === 'visitante' || ui.role === 'membro') return renderVisitante();
+  if (ui.role === 'lider') return renderLider();
+  if (ui.role === 'supervisor') return renderSupervisor();
+  if (ui.role === 'admin' && getRoleLevel(getActiveScope().baseRole) >= getRoleLevel('admin')) return renderAdmin();
+  if (ui.role === 'pastor' && getRoleLevel(getActiveScope().baseRole) >= getRoleLevel('pastor')) return renderPastor();
+  return renderVisitante();
+}
+
+function renderApp() {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  const scope = getActiveScope();
+  const baseRole = scope.baseRole;
+  const lockedSector = scope.baseRole === 'supervisor' ? scope.sector : null;
+  const allowedRoles = getAllowedRolesForBase(baseRole);
+  if (!allowedRoles.some((r) => r.id === ui.role)) {
+    ui.role = baseRole;
+  }
+  if (lockedSector) {
+    ui.supervisorSector = lockedSector;
+    ui.cellSector = lockedSector;
+    const scoped = appState.cells.filter((c) => c.sector === lockedSector);
+    if (!scoped.some((c) => c.id === ui.leaderCellId)) {
+      ui.leaderCellId = scoped[0]?.id || '';
+    }
+  }
+
+  const tabs = TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante;
+  if (!tabs.some((t) => t.id === ui.tab)) {
+    ui.tab = tabs[0].id;
+  }
+
+  syncBodyDensity(ui.role);
+  const openPendingCount = appState.pendingSurvey.filter((p) => !p.resolved).length;
+  const permissions = appState.emailPermissions || [];
+
+  root.innerHTML = `
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <button type="button" class="brand-btn" data-action="brand-click" aria-label="IBVE Sistema">
+            <span class="brand-logo-slot">${getLogoMarkup(24)}</span>
+            <span class="brand-wordmark">IBVE Sistema</span>
+          </button>
+
+          <div class="role-switcher">
+            <div class="role-select-wrap">
+              <select class="role-select" id="role-select" aria-label="Selecionar visualização permitida">
+                ${allowedRoles
+                  .map(
+                    (r) =>
+                      `<option value="${escapeHtml(r.id)}" ${r.id === ui.role ? 'selected' : ''}>${escapeHtml(r.label)}</option>`
+                  )
+                  .join('')}
+              </select>
+              <span class="role-select-chevron">${icon('chevronDown', 15)}</span>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="sidebar" aria-label="Navegação principal">
+          ${tabs
+            .map((t) => {
+              const count = getRoleNavCount(t.id);
+              return `
+                <button type="button" class="sidebar-btn ${ui.tab === t.id ? 'is-active' : ''}" data-action="go-tab" data-tab="${escapeHtml(t.id)}">
+                  <span class="sidebar-btn-main">
+                    ${icon(t.icon, 17)}
+                    <span>${escapeHtml(t.label)}</span>
+                  </span>
+                  ${count ? `<span class="sidebar-count">${escapeHtml(count)}</span>` : ''}
+                </button>
+              `;
+            })
+            .join('')}
+          <div class="sidebar-divider"></div>
+          <div class="stack-sm" style="padding:0 6px;">
+            <label class="field-hint" for="session-email-select">Simular sessão por e-mail</label>
+            <select class="select" id="session-email-select" style="min-height:34px; font-size:12px; padding:4px 8px;">
+              <option value="" ${!ui.sessionEmail ? 'selected' : ''}>Acesso completo (todos)</option>
+              ${permissions
+                .map((p) => {
+                  const label =
+                    p.baseRole === 'supervisor' && p.sector
+                      ? `${p.email} (${p.sector})`
+                      : p.email;
+                  return `<option value="${escapeHtml(p.email)}" ${ui.sessionEmail === p.email ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+                })
+                .join('')}
+            </select>
+          </div>
+          <div class="sidebar-meta">
+            ${escapeHtml(appState.church.name)}${lockedSector ? `<br />Escopo: Setor ${escapeHtml(lockedSector)}` : ''}${openPendingCount > 0 ? `<br />${openPendingCount} pendência(s) de levantamento` : ''}
+          </div>
+        </aside>
+
+        <main class="main-content" id="main-content">
+          ${renderMainContent()}
+        </main>
+      </div>
+
+      <footer class="app-footer">
+        <div class="footer-inner">
+          <div class="footer-top">
+            <span>IBVE Sistema · ${escapeHtml(appState.church.name)}</span>
+            <div class="row-wrap" style="gap:10px; align-items:center;">
+              ${
+                ui.sessionEmail
+                  ? `<button type="button" class="btn btn-outline btn-sm" style="min-height:28px; padding:2px 10px; font-size:12px;" data-action="clear-session-email">
+                      Sair do teste (${escapeHtml(ui.sessionEmail)})
+                    </button>`
+                  : ''
+              }
+              <span>Armazenamento local (localStorage) · Pronto para Supabase e Vercel</span>
+            </div>
+          </div>
+          <div class="footer-pending">
+            <strong>Pendências de levantamento:</strong>
+            Confirmar se os 6 supervisores são 1 casal por setor (Azul, Verde e Vermelho), total exato de células/líderes e média de ~150 membros.
+          </div>
+        </div>
+      </footer>
+
+      <nav class="bottom-nav" aria-label="Navegação inferior">
+        ${tabs
+          .map(
+            (t) => `
+          <button type="button" class="bottom-nav-btn ${ui.tab === t.id ? 'is-active' : ''}" data-action="go-tab" data-tab="${escapeHtml(t.id)}">
+            ${icon(t.icon, 19)}
+            <span>${escapeHtml(t.label)}</span>
+          </button>
+        `
+          )
+          .join('')}
+      </nav>
+    </div>
+  `;
+
+  renderModal();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Eventos delegados                                                          */
+/* -------------------------------------------------------------------------- */
+
+function handleClick(event) {
+  const target = event.target.closest('[data-action]');
+  if (!target) return;
+
+  const action = target.dataset.action;
+
+  if (action === 'brand-click') {
+    if (ui.role === 'admin') {
+      ui.tab = 'config';
+    } else {
+      ui.tab = TABS_BY_ROLE[ui.role][0].id;
+    }
+    renderApp();
+    return;
+  }
+
+  if (action === 'go-tab') {
+    ui.tab = target.dataset.tab;
+    ui.confirmDelete = null;
+    renderApp();
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const isAnimatedDensity = document.body.dataset.density === 'editorial' || document.body.dataset.density === 'pratico';
+    window.scrollTo({ top: 0, behavior: !reduce && isAnimatedDensity ? 'smooth' : 'auto' });
+    return;
+  }
+
+  if (action === 'copy-pix') {
+    copyText(appState.church.pixKey, 'Chave Pix copiada com sucesso.');
+    return;
+  }
+
+  if (action === 'filter-cell-sector') {
+    const lockedSector = getLockedSector();
+    if (lockedSector) return;
+    ui.cellSector = target.dataset.value;
+    renderApp();
+    return;
+  }
+
+  if (action === 'clear-cell-filters') {
+    ui.cellSearch = '';
+    ui.cellSector = getLockedSector() || 'Todos';
+    renderApp();
+    return;
+  }
+
+  if (action === 'filter-supervisor-sector') {
+    const lockedSector = getLockedSector();
+    if (lockedSector) return;
+    ui.supervisorSector = target.dataset.value;
+    renderApp();
+    return;
+  }
+
+  if (action === 'toggle-supervisor-alerts') {
+    ui.supervisorOnlyAlerts = !ui.supervisorOnlyAlerts;
+    renderApp();
+    return;
+  }
+
+  if (action === 'filter-membership') {
+    ui.membershipFilter = target.dataset.value;
+    renderApp();
+    return;
+  }
+
+  if (action === 'filter-finance') {
+    ui.financeFilter = target.dataset.value;
+    renderApp();
+    return;
+  }
+
+  if (action === 'switch-finance-subtab') {
+    ui.financeSubTab = target.dataset.value;
+    renderApp();
+    return;
+  }
+
+  if (action === 'toggle-banner-play') {
+    ui.bannerPlaying = !ui.bannerPlaying;
+    const videoEl = document.getElementById('hero-banner-video');
+    if (videoEl instanceof HTMLVideoElement) {
+      if (ui.bannerPlaying) {
+        videoEl.play?.().catch(() => {});
+      } else {
+        videoEl.pause?.();
+      }
+    }
+    renderApp();
+    return;
+  }
+
+  if (action === 'remove-finance-source') {
+    const value = target.dataset.value;
+    if (value && !DEFAULT_INCOME_SOURCES.includes(value)) {
+      persist({
+        ...appState,
+        financeSources: (appState.financeSources || []).filter((s) => s !== value),
+      });
+      showToast(`Fonte "${value}" removida.`);
+      renderApp();
+    }
+    return;
+  }
+
+  if (action === 'download-receipt') {
+    const tx = appState.financeTransactions.find((t) => t.id === target.dataset.id);
+    if (tx?.receipt?.dataUrl) {
+      downloadReceiptPdf(tx.receipt.dataUrl, tx.receipt.fileName || 'nota-fiscal.pdf');
+    }
+    return;
+  }
+
+  if (action === 'new-scenario') {
+    const sources = {};
+    for (const src of appState.financeSources || DEFAULT_INCOME_SOURCES) {
+      sources[src] = 0;
+    }
+    const created = {
+      id: generateId('scen'),
+      name: `Novo cenário (${(appState.financeScenarios || []).length + 1})`,
+      months: 6,
+      startingBalance: computeFinanceTotals(appState.financeTransactions).balance,
+      sources,
+      fixedExpenses: 0,
+      flexibleExpenses: 0,
+    };
+    persist({ ...appState, financeScenarios: [...(appState.financeScenarios || []), created] });
+    ui.selectedScenarioId = created.id;
+    showToast('Novo cenário de simulação criado.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (action === 'delete-scenario') {
+    const id = target.dataset.id;
+    const remaining = (appState.financeScenarios || []).filter((s) => s.id !== id);
+    if (remaining.length > 0) {
+      persist({ ...appState, financeScenarios: remaining });
+      ui.selectedScenarioId = remaining[0].id;
+      showToast('Cenário removido.');
+      renderApp();
+    }
+    return;
+  }
+
+  if (action === 'delete-permission') {
+    const id = target.dataset.id;
+    persist({
+      ...appState,
+      emailPermissions: (appState.emailPermissions || []).filter((p) => p.id !== id),
+    });
+    showToast('Permissão removida.');
+    renderApp();
+    return;
+  }
+
+  if (action === 'test-email') {
+    const email = target.dataset.email || '';
+    ui.sessionEmail = email;
+    const scope = resolveScopeForEmail(appState.emailPermissions, email);
+    ui.role = scope.baseRole;
+    if (scope.sector) {
+      ui.supervisorSector = scope.sector;
+      ui.cellSector = scope.sector;
+      const scoped = appState.cells.filter((c) => c.sector === scope.sector);
+      ui.leaderCellId = scoped[0]?.id || '';
+    }
+    syncBodyDensity(ui.role);
+    ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
+    const sectorNote = scope.sector ? ` · Setor ${scope.sector}` : '';
+    showToast(`Visualizando como ${email} (nível máx.: ${scope.baseRole}${sectorNote}).`);
+    renderApp();
+    return;
+  }
+
+  if (action === 'clear-session-email') {
+    ui.sessionEmail = '';
+    showToast('Sessão de teste encerrada.');
+    renderApp();
+    return;
+  }
+
+  if (action === 'toggle-activity-status') {
+    const id = target.dataset.id;
+    const activities = appState.activities.map((a) =>
+      a.id === id ? { ...a, status: a.status === 'futura' ? 'realizada' : 'futura' } : a
+    );
+    persist({ ...appState, activities });
+    showToast('Status da atividade atualizado.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (action === 'ask-delete') {
+    ui.confirmDelete = { type: target.dataset.type, id: target.dataset.id };
+    renderApp();
+    return;
+  }
+
+  if (action === 'cancel-delete') {
+    ui.confirmDelete = null;
+    renderApp();
+    return;
+  }
+
+  if (action === 'confirm-delete') {
+    const pending = ui.confirmDelete;
+    ui.confirmDelete = null;
+    if (!pending) return;
+
+    if (pending.type === 'tx') {
+      persist({
+        ...appState,
+        financeTransactions: appState.financeTransactions.filter((t) => t.id !== pending.id),
+      });
+      showToast('Lançamento financeiro removido.', 'success');
+    } else if (pending.type === 'act') {
+      persist({
+        ...appState,
+        activities: appState.activities.filter((a) => a.id !== pending.id),
+      });
+      showToast('Atividade removida.', 'success');
+    } else if (pending.type === 'cell') {
+      persist({
+        ...appState,
+        cells: appState.cells.filter((c) => c.id !== pending.id),
+      });
+      showToast('Célula removida.', 'success');
+    } else if (pending.type === 'mtg') {
+      const allowedCell = getScopedCells().some((c) => c.id === ui.leaderCellId);
+      if (!allowedCell) return;
+      const cells = appState.cells.map((c) =>
+        c.id === ui.leaderCellId
+          ? { ...c, meetings: (c.meetings || []).filter((m) => m.id !== pending.id) }
+          : c
+      );
+      persist({ ...appState, cells });
+      showToast('Encontro removido do histórico.', 'success');
+    } else if (pending.type === 'reset') {
+      appState = resetToSeed();
+      ui.leaderCellId = appState.cells[0]?.id || '';
+      ui.selectedScenarioId = appState.financeScenarios?.[0]?.id || '';
+      showToast('Dados iniciais restaurados.', 'success');
+    }
+
+    renderApp();
+    return;
+  }
+
+  if (action === 'open-decision') {
+    ui.modal = { type: 'decision', id: target.dataset.id, decision: target.dataset.decision };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-new-cell') {
+    ui.modal = { type: 'cell', id: null };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-edit-cell') {
+    ui.modal = { type: 'cell', id: target.dataset.id };
+    renderModal();
+    return;
+  }
+
+  if (action === 'close-modal') {
+    closeModal();
+    return;
+  }
+
+  if (action === 'close-modal-backdrop' && event.target === target) {
+    closeModal();
+    return;
+  }
+
+  if (action === 'remove-logo') {
+    persist({
+      ...appState,
+      church: { ...appState.church, logoDataUrl: null, logoFileName: null },
+    });
+    showToast('Logo oficial removida. Emblema provisório restaurado.');
+    renderApp();
+    return;
+  }
+
+  if (action === 'save-cropped-logo') {
+    const canvas = document.getElementById('cropper-canvas');
+    if (canvas && ui.cropper) {
+      const dataUrl = canvas.toDataURL('image/png');
+      persist({
+        ...appState,
+        church: {
+          ...appState.church,
+          logoDataUrl: dataUrl,
+          logoFileName: ui.cropper.fileName || 'logo-ibve.png',
+        },
+      });
+      closeModal();
+      showToast('Logo oficial atualizada com sucesso.', 'success');
+      renderApp();
+    }
+    return;
+  }
+
+  if (action === 'export-backup') {
+    const json = serializeBackupJson(appState);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ibve-backup-${todayIso()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('Backup .json exportado.', 'success');
+    return;
+  }
+}
+
+async function handleChange(event) {
+  const el = event.target;
+
+  if (el.id === 'role-select') {
+    const baseRole = resolveBaseRoleForEmail(appState.emailPermissions, ui.sessionEmail);
+    const allowed = getAllowedRolesForBase(baseRole);
+    if (!allowed.some((r) => r.id === el.value)) return;
+    ui.role = el.value;
+    syncBodyDensity(ui.role);
+    ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
+    ui.confirmDelete = null;
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'session-email-select') {
+    ui.sessionEmail = el.value;
+    const scope = resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail);
+    if (getRoleLevel(ui.role) > getRoleLevel(scope.baseRole)) {
+      ui.role = scope.baseRole;
+      syncBodyDensity(ui.role);
+      ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
+    }
+    if (scope.sector) {
+      ui.supervisorSector = scope.sector;
+      ui.cellSector = scope.sector;
+      const scoped = appState.cells.filter((c) => c.sector === scope.sector);
+      ui.leaderCellId = scoped[0]?.id || '';
+    }
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'perm-role') {
+    const sectorWrap = document.getElementById('perm-sector-wrap');
+    const sectorSelect = document.getElementById('perm-sector');
+    const isSup = el.value === 'supervisor';
+    if (sectorWrap instanceof HTMLElement) {
+      sectorWrap.style.display = isSup ? '' : 'none';
+    }
+    if (sectorSelect instanceof HTMLSelectElement) {
+      sectorSelect.disabled = !isSup;
+      sectorSelect.required = isSup;
+      if (!isSup) sectorSelect.value = '';
+    }
+    return;
+  }
+
+  if (el.id === 'scenario-select') {
+    ui.selectedScenarioId = el.value;
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'fin-type') {
+    const catSelect = document.getElementById('fin-category');
+    const costWrap = document.getElementById('fin-cost-type-wrap');
+    if (catSelect instanceof HTMLSelectElement) {
+      const list =
+        el.value === 'saida'
+          ? DEFAULT_EXPENSE_CATEGORIES
+          : appState.financeSources || DEFAULT_INCOME_SOURCES;
+      catSelect.innerHTML = list
+        .map((item) => `<option value="${escapeHtml(item)}">${escapeHtml(item)}</option>`)
+        .join('');
+    }
+    if (costWrap instanceof HTMLElement) {
+      costWrap.style.display = el.value === 'saida' ? '' : 'none';
+    }
+    return;
+  }
+
+  if (el.dataset.action === 'attach-receipt' && el.files && el.files[0]) {
+    const txId = el.dataset.id;
+    const tx = appState.financeTransactions.find((t) => t.id === txId);
+    if (!tx) return;
+    const result = await normalizeReceiptToPdf(el.files[0], {
+      description: tx.description,
+      date: tx.date,
+      amount: tx.amount,
+    });
+    if (!result.ok) {
+      showToast(result.error || 'Erro ao processar comprovante.', 'error');
+      el.value = '';
+      return;
+    }
+    const financeTransactions = appState.financeTransactions.map((t) =>
+      t.id === txId ? { ...t, receipt: result.receipt } : t
+    );
+    persist({ ...appState, financeTransactions });
+    showToast(
+      result.receipt.convertedToPdf
+        ? 'Imagem convertida para PDF e vinculada ao lançamento.'
+        : 'Nota fiscal em PDF vinculada ao lançamento.',
+      'success'
+    );
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'leader-cell-select') {
+    const allowed = getScopedCells().some((c) => c.id === el.value);
+    if (!allowed) return;
+    ui.leaderCellId = el.value;
+    ui.confirmDelete = null;
+    renderApp();
+    return;
+  }
+
+  if (el.dataset.action === 'toggle-pending') {
+    const id = el.dataset.id;
+    const pendingSurvey = appState.pendingSurvey.map((item) =>
+      item.id === id ? { ...item, resolved: Boolean(el.checked) } : item
+    );
+    persist({ ...appState, pendingSurvey });
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'logo-file-input' && el.files && el.files[0]) {
+    const file = el.files[0];
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        ui.cropper = { img, zoom: 1, offsetX: 0, offsetY: 0, fileName: file.name };
+        ui.modal = { type: 'cropper' };
+        renderModal();
+      };
+      img.onerror = () => showToast('Arquivo de imagem inválido.', 'error');
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+    el.value = '';
+    return;
+  }
+
+  if (el.id === 'backup-file-input' && el.files && el.files[0]) {
+    const file = el.files[0];
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = parseBackupJson(String(reader.result || ''));
+      if (!result.ok) {
+        showToast(result.error || 'Erro ao restaurar backup.', 'error');
+        return;
+      }
+      persist(result.state);
+      ui.leaderCellId = appState.cells[0]?.id || '';
+      ui.selectedScenarioId = appState.financeScenarios?.[0]?.id || '';
+      showToast('Backup .json restaurado com sucesso.', 'success');
+      renderApp();
+    };
+    reader.readAsText(file);
+    el.value = '';
+  }
+}
+
+function handleInput(event) {
+  const el = event.target;
+  if (el.id === 'cell-search-input') {
+    ui.cellSearch = el.value;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    renderApp();
+    const nextInput = document.getElementById('cell-search-input');
+    if (nextInput) {
+      nextInput.focus();
+      try {
+        nextInput.setSelectionRange(start, end);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function handleSubmit(event) {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+
+  if (form.id === 'form-membership') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const req = {
+      id: generateId('mem'),
+      fullName: String(data.get('fullName') || '').trim(),
+      phone: String(data.get('phone') || '').trim(),
+      email: String(data.get('email') || '').trim(),
+      reason: String(data.get('reason') || MEMBERSHIP_OPTIONS[0]),
+      originChurch: String(data.get('originChurch') || '').trim(),
+      cellInterest: String(data.get('cellInterest') || '').trim(),
+      notes: String(data.get('notes') || '').trim(),
+      status: 'pendente',
+      createdAt: todayIso(),
+      decisionNote: '',
+    };
+    persist({ ...appState, membershipRequests: [req, ...appState.membershipRequests] });
+    form.reset();
+    showToast('Solicitação de membresia enviada com sucesso.', 'success');
+    return;
+  }
+
+  if (form.id === 'form-meeting') {
+    event.preventDefault();
+    if (!getScopedCells().some((c) => c.id === ui.leaderCellId)) {
+      showToast('Acesso restrito ao setor atribuído.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const fixedMembers = Math.max(1, Number(data.get('fixedMembers') || 1));
+    const present = Math.max(0, Number(data.get('present') || 0));
+    const meeting = {
+      id: generateId('mtg'),
+      date: String(data.get('date') || todayIso()),
+      fixedMembers,
+      present,
+      notes: String(data.get('notes') || '').trim(),
+    };
+    const cells = appState.cells.map((c) =>
+      c.id === ui.leaderCellId
+        ? { ...c, fixedMembers, meetings: [...(c.meetings || []), meeting] }
+        : c
+    );
+    persist({ ...appState, cells });
+    showToast('Encontro semanal registrado.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-finance-source') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const name = String(data.get('sourceName') || '').trim();
+    if (!name) return;
+    const current = appState.financeSources || [...DEFAULT_INCOME_SOURCES];
+    if (current.some((s) => s.toLowerCase() === name.toLowerCase())) {
+      showToast('Esta fonte já existe.', 'error');
+      return;
+    }
+    persist({ ...appState, financeSources: [...current, name] });
+    showToast(`Fonte "${name}" adicionada.`, 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-finance') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const amount = Number(data.get('amount') || 0);
+    if (amount <= 0) {
+      showToast('Informe um valor maior que zero.', 'error');
+      return;
+    }
+    const type = String(data.get('type') || 'entrada');
+    const date = String(data.get('date') || todayIso());
+    const description = String(data.get('description') || '').trim();
+    const receiptInput = document.getElementById('fin-receipt');
+    let receipt = null;
+    if (receiptInput instanceof HTMLInputElement && receiptInput.files && receiptInput.files[0]) {
+      const result = await normalizeReceiptToPdf(receiptInput.files[0], { description, date, amount });
+      if (!result.ok) {
+        showToast(result.error || 'Erro ao converter comprovante para PDF.', 'error');
+        return;
+      }
+      receipt = result.receipt;
+    }
+    const tx = {
+      id: generateId('fin'),
+      type,
+      date,
+      category: String(data.get('category') || '').trim(),
+      costType: type === 'saida' ? String(data.get('costType') || 'flexivel') : null,
+      description,
+      amount,
+      receipt,
+    };
+    persist({ ...appState, financeTransactions: [tx, ...appState.financeTransactions] });
+    showToast(
+      receipt?.convertedToPdf
+        ? 'Lançamento salvo com imagem convertida para PDF.'
+        : 'Lançamento adicionado.',
+      'success'
+    );
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-scenario') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const sources = {};
+    for (const src of appState.financeSources || DEFAULT_INCOME_SOURCES) {
+      sources[src] = Math.max(0, Number(data.get(`src__${src}`) || 0));
+    }
+    const updated = {
+      id: ui.selectedScenarioId,
+      name: String(data.get('name') || 'Cenário').trim(),
+      months: Math.max(1, Math.min(24, Number(data.get('months') || 6))),
+      startingBalance: Number(data.get('startingBalance') || 0),
+      sources,
+      fixedExpenses: Math.max(0, Number(data.get('fixedExpenses') || 0)),
+      flexibleExpenses: Math.max(0, Number(data.get('flexibleExpenses') || 0)),
+    };
+    const financeScenarios = (appState.financeScenarios || []).map((s) =>
+      s.id === ui.selectedScenarioId ? updated : s
+    );
+    persist({ ...appState, financeScenarios });
+    showToast('Cenário recalculado (isolado do caixa real).', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-permission') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const email = String(data.get('email') || '').trim().toLowerCase();
+    const baseRole = String(data.get('baseRole') || 'visitante');
+    const rawSector = String(data.get('sector') || '').trim();
+    if (!email) return;
+    if (baseRole === 'supervisor' && !SECTORS.includes(rawSector)) {
+      showToast('Vincule o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
+      return;
+    }
+    const sector = baseRole === 'supervisor' ? rawSector : null;
+    const list = appState.emailPermissions || [];
+    const existingIdx = list.findIndex((p) => String(p.email || '').toLowerCase() === email);
+    const nextList =
+      existingIdx >= 0
+        ? list.map((p, idx) => (idx === existingIdx ? { ...p, email, baseRole, sector } : p))
+        : [...list, { id: generateId('perm'), email, baseRole, sector }];
+    persist({ ...appState, emailPermissions: nextList });
+    showToast(
+      sector
+        ? `Permissão salva para ${email} (Supervisor · Setor ${sector}).`
+        : 'Permissão por e-mail salva.',
+      'success'
+    );
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-media-slots') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const bannerVideoUrl = String(data.get('bannerVideoUrl') || '').trim();
+    const youtubeUrl = String(data.get('youtubeUrl') || '').trim();
+    if (youtubeUrl && !toYouTubeEmbedUrl(youtubeUrl)) {
+      showToast('Informe um link válido do YouTube (watch, youtu.be ou embed).', 'error');
+      return;
+    }
+    persist({
+      ...appState,
+      church: { ...appState.church, bannerVideoUrl },
+      inspireSchool: { ...(appState.inspireSchool || {}), youtubeUrl },
+    });
+    showToast('Links de mídia atualizados.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-activity') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const isInspire = Boolean(data.get('isInspire'));
+    const act = {
+      id: generateId('act'),
+      title: String(data.get('title') || '').trim(),
+      date: String(data.get('date') || todayIso()),
+      time: String(data.get('time') || '').trim(),
+      location: String(data.get('location') || '').trim(),
+      category: String(data.get('category') || 'Culto'),
+      tag: isInspire ? 'Inspire' : '',
+      status: 'futura',
+      description: String(data.get('description') || '').trim(),
+      imageUrl: isInspire ? EDITORIAL_IMAGES.fellowship : EDITORIAL_IMAGES.worshipHall,
+    };
+    persist({ ...appState, activities: [act, ...appState.activities] });
+    showToast('Atividade cadastrada.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-pix') {
+    event.preventDefault();
+    const data = new FormData(form);
+    persist({
+      ...appState,
+      church: {
+        ...appState.church,
+        pixKey: String(data.get('pixKey') || '').trim(),
+        pixKeyType: String(data.get('pixKeyType') || 'E-mail'),
+        pixHolder: String(data.get('pixHolder') || '').trim(),
+        pixBank: String(data.get('pixBank') || '').trim(),
+      },
+    });
+    showToast('Dados de Pix atualizados.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-decision' && ui.modal?.type === 'decision') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const decisionNote = String(data.get('decisionNote') || '').trim();
+    const membershipRequests = appState.membershipRequests.map((r) =>
+      r.id === ui.modal.id ? { ...r, status: ui.modal.decision, decisionNote } : r
+    );
+    persist({ ...appState, membershipRequests });
+    const msg = ui.modal.decision === 'aprovada' ? 'Solicitação aprovada.' : 'Solicitação recusada.';
+    closeModal();
+    showToast(msg, 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-cell' && ui.modal?.type === 'cell') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const fields = {
+      name: String(data.get('name') || '').trim(),
+      sector: String(data.get('sector') || 'Azul'),
+      neighborhood: String(data.get('neighborhood') || '').trim(),
+      address: String(data.get('address') || '').trim(),
+      schedule: String(data.get('schedule') || '').trim(),
+      leaderName: String(data.get('leaderName') || '').trim(),
+      leaderPhone: String(data.get('leaderPhone') || '').trim(),
+      fixedMembers: Math.max(1, Number(data.get('fixedMembers') || 1)),
+    };
+
+    if (ui.modal.id) {
+      const cells = appState.cells.map((c) => (c.id === ui.modal.id ? { ...c, ...fields } : c));
+      persist({ ...appState, cells });
+      showToast('Célula atualizada.', 'success');
+    } else {
+      const newCell = {
+        id: generateId('cel'),
+        ...fields,
+        meetings: [],
+      };
+      persist({ ...appState, cells: [...appState.cells, newCell] });
+      showToast('Nova célula criada.', 'success');
+    }
+    closeModal();
+    renderApp();
+  }
+}
+
+/* Inicialização */
+document.addEventListener('click', handleClick);
+document.addEventListener('change', handleChange);
+document.addEventListener('input', handleInput);
+document.addEventListener('submit', handleSubmit);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ui.modal) closeModal();
+});
+
+renderApp();
