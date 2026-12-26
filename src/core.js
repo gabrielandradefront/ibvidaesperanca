@@ -13,14 +13,15 @@ export const SCHEMA_VERSION = 1;
 
 export const ROLES = [
   { id: 'visitante', label: 'Visitante', shortLabel: 'Visitante', density: 'editorial', level: 0 },
-  { id: 'lider', label: 'Líder de Célula', shortLabel: 'Líder', density: 'pratico', level: 1 },
-  { id: 'supervisor', label: 'Supervisor de Setor', shortLabel: 'Supervisor', density: 'monitoramento', level: 2 },
-  { id: 'financeiro', label: 'Assistente Financeiro', shortLabel: 'Financeiro', density: 'sobrio', level: 3 },
-  { id: 'pastor', label: 'Pastor', shortLabel: 'Pastor', density: 'executivo', level: 4 },
-  { id: 'desenvolvedor', label: 'Desenvolvedor', shortLabel: 'Desenvolvedor', density: 'executivo', level: 5 },
+  { id: 'membro', label: 'Membro', shortLabel: 'Membro', density: 'editorial', level: 1 },
+  { id: 'lider', label: 'Líder de Célula', shortLabel: 'Líder', density: 'pratico', level: 2 },
+  { id: 'supervisor', label: 'Supervisor de Setor', shortLabel: 'Supervisor', density: 'monitoramento', level: 3 },
+  { id: 'financeiro', label: 'Assistente Financeiro', shortLabel: 'Financeiro', density: 'sobrio', level: 4 },
+  { id: 'pastor', label: 'Pastor', shortLabel: 'Pastor', density: 'executivo', level: 5 },
+  { id: 'desenvolvedor', label: 'Desenvolvedor', shortLabel: 'Desenvolvedor', density: 'executivo', level: 6 },
 ];
 
-export const ROLE_ORDER = ['visitante', 'lider', 'supervisor', 'financeiro', 'pastor', 'desenvolvedor'];
+export const ROLE_ORDER = ['visitante', 'membro', 'lider', 'supervisor', 'financeiro', 'pastor', 'desenvolvedor'];
 
 export const DEFAULT_INCOME_SOURCES = ['Dízimos', 'Ofertas', 'Cantina', 'Biblioteca', 'Roupas'];
 
@@ -670,7 +671,6 @@ export function computeFinanceTotals(transactions) {
 export function normalizeRoleId(roleId) {
   const raw = String(roleId || '').trim().toLowerCase();
   if (raw === 'admin') return 'financeiro';
-  if (raw === 'membro') return 'visitante';
   if (ROLE_ORDER.includes(raw)) return raw;
   return 'visitante';
 }

@@ -118,6 +118,13 @@ const TABS_BY_ROLE = {
     { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
     { id: 'membresia', label: 'Membresia', icon: 'userPlus' },
   ],
+  membro: [
+    { id: 'inicio', label: 'Início', icon: 'home' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'celulas', label: 'Células', icon: 'users' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+    { id: 'membresia', label: 'Membresia', icon: 'userPlus' },
+  ],
   lider: [
     { id: 'celula', label: 'Minha Célula', icon: 'users' },
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
@@ -518,6 +525,7 @@ function getScopedCells() {
 
 const DENSITY_BY_ROLE = {
   visitante: 'editorial',
+  membro: 'editorial',
   lider: 'pratico',
   supervisor: 'monitoramento',
   financeiro: 'sobrio',
@@ -2154,7 +2162,9 @@ function renderVisitante() {
       ? 'celulas'
       : 'membresia';
 
-  const memberHubCard = isLoggedIn
+  const showMemberCard = isLoggedIn && ui.role === 'membro';
+
+  const memberHubCard = showMemberCard
     ? `
       <section class="member-hub-card editorial-enter" aria-label="Cartão de membro">
         <div class="member-hub-info">
@@ -3760,7 +3770,7 @@ function renderMainContent() {
     if (!ui.authUser) return renderVisitante();
     return renderInspireSchoolView();
   }
-  if (ui.role === 'visitante') return renderVisitante();
+  if (ui.role === 'visitante' || ui.role === 'membro') return renderVisitante();
   if (ui.role === 'lider') return renderLider();
   if (ui.role === 'supervisor') return renderSupervisor();
   const baseLevel = getRoleLevel(getActiveScope().baseRole);
