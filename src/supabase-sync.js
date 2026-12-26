@@ -181,32 +181,18 @@ export async function fetchAccessProfile(client, user) {
       if (retry.error) return { ok: false, error: retry.error.message };
       if (!retry.data) {
         return {
-          ok: true,
-          profile: {
-            id: user.id,
-            email,
-            role_base: 'visitante',
-            baseRole: 'visitante',
-            setor_designado: null,
-            sector: null,
-            ativo: true,
-          },
+          ok: false,
+          notFound: true,
+          error: 'Acesso não liberado. Este e-mail não possui perfil cadastrado em perfis_acesso.',
         };
       }
       return { ok: true, profile: mapPerfilRow(retry.data) };
     }
     if (!data) {
       return {
-        ok: true,
-        profile: {
-          id: user.id || email,
-          email,
-          role_base: 'visitante',
-          baseRole: 'visitante',
-          setor_designado: null,
-          sector: null,
-          ativo: true,
-        },
+        ok: false,
+        notFound: true,
+        error: 'Acesso não liberado. Este e-mail não possui perfil cadastrado em perfis_acesso.',
       };
     }
     return { ok: true, profile: mapPerfilRow(data) };
@@ -238,25 +224,27 @@ export async function signInWithSupabase(email, password) {
     const user = data?.user;
     const profileRes = await fetchAccessProfile(client, user);
     if (!profileRes.ok) {
-      lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: profileRes.error };
+      await client.auth.signOut();
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: profileRes.error };
       return {
-        ok: true,
-        user: {
-          id: user?.id || cleanEmail,
-          email: cleanEmail,
-          role_base: 'visitante',
-          setor_designado: null,
-          ativo: true,
-        },
-        warning: `Autenticado, mas não foi possível ler perfis_acesso: ${profileRes.error}`,
+        ok: false,
+        accessDenied: true,
+        error: profileRes.notFound
+          ? profileRes.error
+          : `Acesso não liberado. Não foi possível validar seu perfil: ${profileRes.error}`,
       };
     }
 
     const profile = profileRes.profile;
     if (profile.ativo === false) {
       await client.auth.signOut();
-      lastSyncInfo = { ...lastSyncInfo, authenticated: false };
-      return { ok: false, error: 'Este perfil está desativado em perfis_acesso.' };
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: 'Perfil inativo.' };
+      return {
+        ok: false,
+        accessDenied: true,
+        deactivated: true,
+        error: 'Acesso não liberado. Este perfil está desativado em perfis_acesso.',
+      };
     }
 
     lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: null };
@@ -301,24 +289,28 @@ export async function getCurrentSupabaseSession() {
     const authUser = data.session.user;
     const profileRes = await fetchAccessProfile(client, authUser);
     if (!profileRes.ok) {
-      lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: profileRes.error };
+      await client.auth.signOut();
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: profileRes.error };
       return {
         ok: true,
-        user: {
-          id: authUser.id,
-          email: String(authUser.email || '').toLowerCase(),
-          role_base: 'visitante',
-          setor_designado: null,
-          ativo: true,
-        },
-        warning: profileRes.error,
+        user: null,
+        accessDenied: true,
+        error: profileRes.notFound
+          ? profileRes.error
+          : `Acesso não liberado. Não foi possível validar seu perfil: ${profileRes.error}`,
       };
     }
 
     if (profileRes.profile.ativo === false) {
       await client.auth.signOut();
-      lastSyncInfo = { ...lastSyncInfo, authenticated: false };
-      return { ok: true, user: null, deactivated: true };
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: 'Perfil inativo.' };
+      return {
+        ok: true,
+        user: null,
+        accessDenied: true,
+        deactivated: true,
+        error: 'Acesso não liberado. Este perfil está desativado em perfis_acesso.',
+      };
     }
 
     lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: null };

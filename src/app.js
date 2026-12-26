@@ -74,9 +74,13 @@ const ui = {
   role: 'visitante',
   tab: 'inicio',
   authUser: null, // { id, email, role_base, setor_designado, ativo } quando autenticado via Supabase Auth
+  authChecked: false, // evita exibir painéis internos antes de validar a sessão Supabase
   authLoading: false,
+  authError: '',
+  lastLoginEmail: '',
+  guestMode: false, // true apenas quando o usuário escolhe "Continuar como visitante"
   syncing: false,
-  sessionEmail: '', // simulador offline (apenas quando não há sessão real Supabase Auth)
+  sessionEmail: '',
   bannerPlaying: true,
   // Filtros
   cellSearch: '',
@@ -177,7 +181,7 @@ function getActiveScope() {
     const sector = baseRole === 'supervisor' && SECTORS.includes(rawSector) ? rawSector : null;
     return { baseRole, sector, ativo: ui.authUser.ativo !== false, isRestrictedSession: true, isSupabaseAuth: true };
   }
-  return { ...resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail), isSupabaseAuth: false };
+  return { baseRole: 'visitante', sector: null, ativo: true, isRestrictedSession: true, isSupabaseAuth: false };
 }
 
 function isDeveloper() {
@@ -1294,7 +1298,7 @@ function renderFinanceView(canEdit = false) {
 /* -------------------------------------------------------------------------- */
 
 function renderInspireSchoolView() {
-  const unlocked = getRoleLevel(ui.role) >= getRoleLevel('lider');
+  const unlocked = Boolean(ui.authUser) && getRoleLevel(ui.role) >= getRoleLevel('lider');
   const canEditLessons = isDeveloper();
   const badgeText = appState.inspireSchool?.badge || 'Novidade / Em construção';
   const rawYt = appState.inspireSchool?.youtubeUrl || '';
@@ -2732,7 +2736,10 @@ function getRoleNavCount(tabId) {
 }
 
 function renderMainContent() {
-  if (ui.tab === 'inspire-school') return renderInspireSchoolView();
+  if (ui.tab === 'inspire-school') {
+    if (!ui.authUser) return renderVisitante();
+    return renderInspireSchoolView();
+  }
   if (ui.role === 'visitante') return renderVisitante();
   if (ui.role === 'lider') return renderLider();
   if (ui.role === 'supervisor') return renderSupervisor();
@@ -2743,16 +2750,82 @@ function renderMainContent() {
   return renderVisitante();
 }
 
+function renderLoginGate() {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  syncBodyDensity('sobrio');
+  const errorHtml = ui.authError
+    ? `<div class="auth-error" role="alert">
+        ${icon('alertTriangle', 16)}
+        <span>${escapeHtml(ui.authError)}</span>
+      </div>`
+    : '';
+
+  root.innerHTML = `
+    <div class="auth-gate">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="auth-logo-slot">${getLogoMarkup(36)}</div>
+          <h1 class="auth-title">IBVE Sistema</h1>
+        </div>
+
+        ${
+          !ui.authChecked
+            ? `<div class="auth-loading" role="status">
+                ${icon('refresh', 16)}
+                <span>Verificando sessão...</span>
+              </div>`
+            : `${errorHtml}
+              <form id="form-supabase-gate-login" class="stack-md" novalidate>
+                <div class="field">
+                  <label class="label" for="gate-email">E-mail</label>
+                  <input class="input" id="gate-email" name="email" type="email" required autocomplete="email" placeholder="voce@ibve.org.br" value="${escapeHtml(ui.lastLoginEmail)}" ${ui.authLoading ? 'disabled' : ''} />
+                </div>
+                <div class="field">
+                  <label class="label" for="gate-password">Senha</label>
+                  <input class="input" id="gate-password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" ${ui.authLoading ? 'disabled' : ''} />
+                </div>
+                <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;" ${ui.authLoading ? 'disabled' : ''}>
+                  ${icon('lock', 15)}
+                  <span>${ui.authLoading ? 'Entrando...' : 'Entrar'}</span>
+                </button>
+              </form>
+
+              <div class="auth-divider"><span>ou</span></div>
+
+              <button type="button" class="btn btn-outline auth-guest-btn" data-action="continue-as-guest">
+                <span>Continuar como visitante</span>
+              </button>`
+        }
+      </div>
+
+      <p class="auth-gate-footer">${escapeHtml(appState.church.name)}</p>
+    </div>
+  `;
+
+  renderModal();
+}
+
 function renderApp() {
   const root = document.getElementById('app');
   if (!root) return;
 
+  if (!ui.authUser && !ui.guestMode) {
+    renderLoginGate();
+    return;
+  }
+
   const scope = getActiveScope();
   const baseRole = scope.baseRole;
+  const isGuest = !ui.authUser && ui.guestMode;
   const lockedSector = scope.baseRole === 'supervisor' ? scope.sector : null;
-  const allowedRoles = getAllowedRolesForBase(baseRole);
-  if (!allowedRoles.some((r) => r.id === ui.role)) {
+  const allowedRoles = isGuest ? [] : getAllowedRolesForBase(baseRole);
+  if (!isGuest && !allowedRoles.some((r) => r.id === ui.role)) {
     ui.role = baseRole;
+  }
+  if (isGuest) {
+    ui.role = 'visitante';
   }
   if (lockedSector) {
     ui.supervisorSector = lockedSector;
@@ -2763,15 +2836,44 @@ function renderApp() {
     }
   }
 
-  const tabs = TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante;
+  const rawTabs = TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante;
+  const tabs = isGuest ? rawTabs.filter((t) => t.id !== 'inspire-school') : rawTabs;
   if (!tabs.some((t) => t.id === ui.tab)) {
     ui.tab = tabs[0].id;
   }
 
   syncBodyDensity(ui.role);
   const openPendingCount = appState.pendingSurvey.filter((p) => !p.resolved).length;
-  const permissions = appState.emailPermissions || [];
   const syncStatus = getSyncStatus();
+
+  const headerControls = ui.authUser
+    ? `
+        ${
+          allowedRoles.length > 1
+            ? `<div class="role-select-wrap">
+                <select class="role-select" id="role-select" aria-label="Selecionar visualização permitida">
+                  ${allowedRoles
+                    .map(
+                      (r) =>
+                        `<option value="${escapeHtml(r.id)}" ${r.id === ui.role ? 'selected' : ''}>${escapeHtml(r.label)}</option>`
+                    )
+                    .join('')}
+                </select>
+                <span class="role-select-chevron">${icon('chevronDown', 15)}</span>
+              </div>`
+            : `<span class="role-lock-label">${escapeHtml(allowedRoles[0]?.label || 'Visitante')}</span>`
+        }
+        <button type="button" class="btn btn-outline btn-sm btn-logout" data-action="sign-out-supabase" aria-label="Sair">
+          ${icon('logOut', 14)}
+          <span>Sair</span>
+        </button>
+      `
+    : `
+        <button type="button" class="btn btn-outline btn-sm btn-logout" data-action="return-to-login" aria-label="Entrar">
+          ${icon('lock', 14)}
+          <span>Entrar</span>
+        </button>
+      `;
 
   root.innerHTML = `
     <div class="app-shell">
@@ -2783,21 +2885,7 @@ function renderApp() {
           </button>
 
           <div class="role-switcher" style="gap:8px;">
-            <div class="role-select-wrap">
-              <select class="role-select" id="role-select" aria-label="Selecionar visualização permitida">
-                ${allowedRoles
-                  .map(
-                    (r) =>
-                      `<option value="${escapeHtml(r.id)}" ${r.id === ui.role ? 'selected' : ''}>${escapeHtml(r.label)}</option>`
-                  )
-                  .join('')}
-              </select>
-              <span class="role-select-chevron">${icon('chevronDown', 15)}</span>
-            </div>
-            <button type="button" class="btn btn-outline btn-sm" style="min-height:34px; padding:0 10px;" data-action="open-auth-modal" aria-label="${ui.authUser ? 'Conta Supabase conectada' : 'Entrar com Supabase Auth'}">
-              ${icon(ui.authUser ? 'check' : 'lock', 14)}
-              <span>${ui.authUser ? 'Conta' : 'Entrar'}</span>
-            </button>
+            ${headerControls}
           </div>
         </div>
       </header>
@@ -2819,30 +2907,27 @@ function renderApp() {
             })
             .join('')}
           ${
-            !ui.authUser
+            ui.authUser
               ? `<div class="sidebar-divider"></div>
                  <div class="stack-sm" style="padding:0 6px;">
-                   <label class="field-hint" for="session-email-select">Simular sessão (cache local)</label>
-                   <select class="select" id="session-email-select" style="min-height:34px; font-size:12px; padding:4px 8px;">
-                     <option value="" ${!ui.sessionEmail ? 'selected' : ''}>Acesso completo (todos)</option>
-                     ${permissions
-                       .map((p) => {
-                         const label =
-                           p.baseRole === 'supervisor' && p.sector
-                             ? `${p.email} (${p.sector})`
-                             : p.email;
-                         return `<option value="${escapeHtml(p.email)}" ${ui.sessionEmail === p.email ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-                       })
-                       .join('')}
-                   </select>
+                   <div class="sidebar-meta" style="padding:0;">
+                     <strong style="color:var(--text-primary); word-break:break-all;">${escapeHtml(ui.authUser.email)}</strong>
+                   </div>
+                   <button type="button" class="btn btn-outline btn-sm" style="justify-content:center; width:100%;" data-action="sign-out-supabase">
+                     ${icon('logOut', 14)}
+                     <span>Sair</span>
+                   </button>
                  </div>`
               : `<div class="sidebar-divider"></div>
-                 <div class="sidebar-meta" style="padding-top:0;">
-                   <strong style="color:var(--text-primary);">${escapeHtml(ui.authUser.email)}</strong>
+                 <div class="stack-sm" style="padding:0 6px;">
+                   <button type="button" class="btn btn-outline btn-sm" style="justify-content:center; width:100%;" data-action="return-to-login">
+                     ${icon('lock', 14)}
+                     <span>Entrar</span>
+                   </button>
                  </div>`
           }
           <div class="sidebar-meta">
-            ${escapeHtml(appState.church.name)}${lockedSector ? `<br />Escopo: Setor ${escapeHtml(lockedSector)}` : ''}${openPendingCount > 0 ? `<br />${openPendingCount} pendência(s) de levantamento` : ''}
+            ${escapeHtml(appState.church.name)}${lockedSector ? `<br />Escopo: Setor ${escapeHtml(lockedSector)}` : ''}${ui.authUser && openPendingCount > 0 ? `<br />${openPendingCount} pendência(s) de levantamento` : ''}
           </div>
         </aside>
 
@@ -2855,21 +2940,16 @@ function renderApp() {
         <div class="footer-inner">
           <div class="footer-top">
             <span>IBVE Sistema · ${escapeHtml(appState.church.name)}</span>
-            <div class="row-wrap" style="gap:10px; align-items:center;">
-              ${
-                !ui.authUser && ui.sessionEmail
-                  ? `<button type="button" class="btn btn-outline btn-sm" style="min-height:28px; padding:2px 10px; font-size:12px;" data-action="clear-session-email">
-                      Sair do teste (${escapeHtml(ui.sessionEmail)})
-                    </button>`
-                  : ''
-              }
-              <span>${escapeHtml(syncStatus.label)}</span>
-            </div>
+            <span>${escapeHtml(isGuest ? 'Modo visitante' : syncStatus.label)}</span>
           </div>
-          <div class="footer-pending">
-            <strong>Pendências de levantamento:</strong>
-            Confirmar se os 6 supervisores são 1 casal por setor (Azul, Verde e Vermelho), total exato de células/líderes e média de ~150 membros.
-          </div>
+          ${
+            ui.authUser
+              ? `<div class="footer-pending">
+                  <strong>Pendências de levantamento:</strong>
+                  Confirmar se os 6 supervisores são 1 casal por setor (Azul, Verde e Vermelho), total exato de células/líderes e média de ~150 membros.
+                </div>`
+              : ''
+          }
         </div>
       </footer>
 
@@ -2901,7 +2981,34 @@ async function handleClick(event) {
 
   const action = target.dataset.action;
 
+  if (action === 'continue-as-guest') {
+    ui.guestMode = true;
+    ui.authError = '';
+    ui.role = 'visitante';
+    ui.tab = 'inicio';
+    closeModal();
+    renderApp();
+    return;
+  }
+
+  if (action === 'return-to-login') {
+    ui.guestMode = false;
+    ui.authError = '';
+    ui.role = 'visitante';
+    ui.tab = 'inicio';
+    closeModal();
+    renderApp();
+    return;
+  }
+
   if (action === 'open-auth-modal') {
+    if (!ui.authUser) {
+      ui.guestMode = false;
+      ui.authError = '';
+      closeModal();
+      renderApp();
+      return;
+    }
     ui.modal = { type: 'auth' };
     renderModal();
     return;
@@ -2910,6 +3017,8 @@ async function handleClick(event) {
   if (action === 'sign-out-supabase') {
     await signOutSupabase();
     ui.authUser = null;
+    ui.guestMode = false;
+    ui.authError = '';
     ui.sessionEmail = '';
     ui.role = 'visitante';
     ui.tab = 'inicio';
@@ -3323,6 +3432,7 @@ async function handleChange(event) {
   const el = event.target;
 
   if (el.id === 'role-select') {
+    if (!ui.authUser) return;
     const scope = getActiveScope();
     const allowed = getAllowedRolesForBase(scope.baseRole);
     if (!allowed.some((r) => r.id === el.value)) return;
@@ -3335,21 +3445,6 @@ async function handleChange(event) {
   }
 
   if (el.id === 'session-email-select') {
-    if (ui.authUser) return;
-    ui.sessionEmail = el.value;
-    const scope = resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail);
-    if (getRoleLevel(ui.role) > getRoleLevel(scope.baseRole)) {
-      ui.role = scope.baseRole;
-      syncBodyDensity(ui.role);
-      ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
-    }
-    if (scope.sector) {
-      ui.supervisorSector = scope.sector;
-      ui.cellSector = scope.sector;
-      const scoped = appState.cells.filter((c) => c.sector === scope.sector);
-      ui.leaderCellId = scoped[0]?.id || '';
-    }
-    renderApp();
     return;
   }
 
@@ -3553,32 +3648,37 @@ async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
 
-  if (form.id === 'form-supabase-auth') {
+  if (form.id === 'form-supabase-gate-login' || form.id === 'form-supabase-auth') {
     event.preventDefault();
+    const isGate = form.id === 'form-supabase-gate-login';
     const data = new FormData(form);
     const email = String(data.get('email') || '').trim().toLowerCase();
     const password = String(data.get('password') || '');
+    ui.lastLoginEmail = email;
+    ui.authError = '';
     ui.authLoading = true;
-    renderModal();
+    if (isGate) renderLoginGate();
+    else renderModal();
     const res = await signInWithSupabase(email, password);
     ui.authLoading = false;
     if (!res.ok) {
-      renderModal();
-      showToast(res.error || 'Falha ao autenticar no Supabase.', 'error');
+      ui.authError = res.error || 'Falha ao autenticar no Supabase.';
+      if (isGate) renderLoginGate();
+      else renderModal();
+      showToast(ui.authError, 'error');
       return;
     }
+    ui.lastLoginEmail = '';
+    ui.guestMode = false;
+    ui.authError = '';
     applyAuthUser(res.user);
     closeModal();
-    if (res.warning) {
-      showToast(res.warning, 'error');
-    } else {
-      const roleLabel = ROLES.find((r) => r.id === getActiveScope().baseRole)?.label || res.user.role_base;
-      const sectorSuffix =
-        getActiveScope().baseRole === 'supervisor' && getActiveScope().sector
-          ? ` · Setor ${getActiveScope().sector}`
-          : '';
-      showToast(`Conectado como ${res.user.email} (${roleLabel}${sectorSuffix}).`, 'success');
-    }
+    const roleLabel = ROLES.find((r) => r.id === getActiveScope().baseRole)?.label || res.user.role_base;
+    const sectorSuffix =
+      getActiveScope().baseRole === 'supervisor' && getActiveScope().sector
+        ? ` · Setor ${getActiveScope().sector}`
+        : '';
+    showToast(`Conectado como ${res.user.email} (${roleLabel}${sectorSuffix}).`, 'success');
     renderApp();
     await syncFromSupabase(true);
     renderApp();
@@ -4016,18 +4116,36 @@ function applyAuthUser(user) {
 }
 
 async function bootstrapSupabase() {
-  const sessionRes = await getCurrentSupabaseSession();
-  if (sessionRes.deactivated) {
-    showToast('Seu perfil está inativo em perfis_acesso.', 'error');
+  let sessionRes = { ok: false, user: null };
+  try {
+    sessionRes = await getCurrentSupabaseSession();
+  } catch {
+    sessionRes = { ok: false, user: null };
+  } finally {
+    ui.authChecked = true;
+  }
+  if (sessionRes.accessDenied) {
+    ui.authUser = null;
+    ui.guestMode = false;
+    ui.authError =
+      sessionRes.error || 'Acesso não liberado. Perfil ausente ou inativo em perfis_acesso.';
+    renderApp();
+    showToast(ui.authError, 'error');
   } else if (sessionRes.user) {
+    ui.authError = '';
+    ui.guestMode = false;
     applyAuthUser(sessionRes.user);
     renderApp();
+    await syncFromSupabase(true);
+    renderApp();
+  } else {
+    renderApp();
   }
-  await syncFromSupabase(true);
-  renderApp();
 
   await onSupabaseAuthChange(async (session) => {
     if (!session && ui.authUser) {
+      ui.guestMode = false;
+      ui.authError = '';
       applyAuthUser(null);
       renderApp();
     }
