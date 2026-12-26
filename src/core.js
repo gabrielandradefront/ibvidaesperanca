@@ -13,14 +13,14 @@ export const SCHEMA_VERSION = 1;
 
 export const ROLES = [
   { id: 'visitante', label: 'Visitante', shortLabel: 'Visitante', density: 'editorial', level: 0 },
-  { id: 'membro', label: 'Membro', shortLabel: 'Membro', density: 'editorial', level: 1 },
-  { id: 'lider', label: 'Líder de Célula', shortLabel: 'Líder', density: 'pratico', level: 2 },
-  { id: 'supervisor', label: 'Supervisor de Setor', shortLabel: 'Supervisor', density: 'monitoramento', level: 3 },
-  { id: 'admin', label: 'Assistente Financeiro', shortLabel: 'Financeiro', density: 'sobrio', level: 4 },
-  { id: 'pastor', label: 'Pastor', shortLabel: 'Pastor', density: 'executivo', level: 5 },
+  { id: 'lider', label: 'Líder de Célula', shortLabel: 'Líder', density: 'pratico', level: 1 },
+  { id: 'supervisor', label: 'Supervisor de Setor', shortLabel: 'Supervisor', density: 'monitoramento', level: 2 },
+  { id: 'financeiro', label: 'Assistente Financeiro', shortLabel: 'Financeiro', density: 'sobrio', level: 3 },
+  { id: 'pastor', label: 'Pastor', shortLabel: 'Pastor', density: 'executivo', level: 4 },
+  { id: 'desenvolvedor', label: 'Desenvolvedor', shortLabel: 'Desenvolvedor', density: 'executivo', level: 5 },
 ];
 
-export const ROLE_ORDER = ['visitante', 'membro', 'lider', 'supervisor', 'admin', 'pastor'];
+export const ROLE_ORDER = ['visitante', 'lider', 'supervisor', 'financeiro', 'pastor', 'desenvolvedor'];
 
 export const DEFAULT_INCOME_SOURCES = ['Dízimos', 'Ofertas', 'Cantina', 'Biblioteca', 'Roupas'];
 
@@ -99,16 +99,17 @@ function createSeedState() {
       ],
     },
     emailPermissions: [
-      { id: 'perm_pastor', email: 'pastor@ibve.org.br', baseRole: 'pastor', sector: null },
-      { id: 'perm_fin', email: 'financeiro@ibve.org.br', baseRole: 'admin', sector: null },
-      { id: 'perm_sup', email: 'supervisor@ibve.org.br', baseRole: 'supervisor', sector: 'Azul' },
-      { id: 'perm_sup_verde', email: 'supervisor.verde@ibve.org.br', baseRole: 'supervisor', sector: 'Verde' },
-      { id: 'perm_sup_verm', email: 'supervisor.vermelho@ibve.org.br', baseRole: 'supervisor', sector: 'Vermelho' },
-      { id: 'perm_lider', email: 'lider@ibve.org.br', baseRole: 'lider', sector: null },
-      { id: 'perm_membro', email: 'membro@ibve.org.br', baseRole: 'membro', sector: null },
-      { id: 'perm_vis', email: 'visitante@ibve.org.br', baseRole: 'visitante', sector: null },
+      { id: 'perm_dev', email: 'dev@ibve.org.br', baseRole: 'desenvolvedor', sector: null, ativo: true },
+      { id: 'perm_pastor', email: 'pastor@ibve.org.br', baseRole: 'pastor', sector: null, ativo: true },
+      { id: 'perm_fin', email: 'financeiro@ibve.org.br', baseRole: 'financeiro', sector: null, ativo: true },
+      { id: 'perm_sup', email: 'supervisor@ibve.org.br', baseRole: 'supervisor', sector: 'Azul', ativo: true },
+      { id: 'perm_sup_verde', email: 'supervisor.verde@ibve.org.br', baseRole: 'supervisor', sector: 'Verde', ativo: true },
+      { id: 'perm_sup_verm', email: 'supervisor.vermelho@ibve.org.br', baseRole: 'supervisor', sector: 'Vermelho', ativo: true },
+      { id: 'perm_lider', email: 'lider@ibve.org.br', baseRole: 'lider', sector: null, ativo: true },
+      { id: 'perm_vis', email: 'visitante@ibve.org.br', baseRole: 'visitante', sector: null, ativo: true },
     ],
     financeSources: [...DEFAULT_INCOME_SOURCES],
+    expenseCategories: [...DEFAULT_EXPENSE_CATEGORIES],
     financeScenarios: [
       {
         id: 'scen_base',
@@ -661,8 +662,16 @@ export function computeFinanceTotals(transactions) {
   };
 }
 
+export function normalizeRoleId(roleId) {
+  const raw = String(roleId || '').trim().toLowerCase();
+  if (raw === 'admin') return 'financeiro';
+  if (raw === 'membro') return 'visitante';
+  if (ROLE_ORDER.includes(raw)) return raw;
+  return 'visitante';
+}
+
 export function getRoleLevel(roleId) {
-  const normalized = roleId === 'financeiro' ? 'admin' : roleId;
+  const normalized = normalizeRoleId(roleId);
   const idx = ROLE_ORDER.indexOf(normalized);
   return idx >= 0 ? idx : 0;
 }
@@ -683,36 +692,34 @@ export function getAllowedRolesForBase(baseRoleId) {
  * @param {string} email
  */
 export function resolveBaseRoleForEmail(permissions, email) {
-  const clean = String(email || '').trim().toLowerCase();
-  if (!clean) return 'pastor'; // Sem sessão filtrada: permite testar toda a cascata
-  const found = (permissions || []).find((p) => String(p.email || '').trim().toLowerCase() === clean);
-  return found ? (found.baseRole === 'financeiro' ? 'admin' : found.baseRole) : 'visitante';
+  return resolveScopeForEmail(permissions, email).baseRole;
 }
 
 /**
- * Resolve papel base e escopo de setor atribuídos para um e-mail.
+ * Resolve papel base, setor designado e status ativo para um e-mail.
  * Para Supervisores, o setor (Azul, Verde ou Vermelho) é obrigatório e restringe toda a cascata.
  * @param {any[]} permissions
  * @param {string} email
- * @returns {{ baseRole: string, sector: string | null, isRestrictedSession: boolean }}
+ * @returns {{ baseRole: string, sector: string | null, ativo: boolean, isRestrictedSession: boolean }}
  */
 export function resolveScopeForEmail(permissions, email) {
   const clean = String(email || '').trim().toLowerCase();
   if (!clean) {
-    return { baseRole: 'pastor', sector: null, isRestrictedSession: false };
+    return { baseRole: 'desenvolvedor', sector: null, ativo: true, isRestrictedSession: false };
   }
   const found = (permissions || []).find((p) => String(p.email || '').trim().toLowerCase() === clean);
-  if (!found) {
-    return { baseRole: 'visitante', sector: null, isRestrictedSession: true };
+  if (!found || found.ativo === false) {
+    return { baseRole: 'visitante', sector: null, ativo: found ? false : true, isRestrictedSession: true };
   }
-  const baseRole = found.baseRole === 'financeiro' ? 'admin' : found.baseRole;
+  const baseRole = normalizeRoleId(found.baseRole ?? found.role_base);
+  const rawSector = found.sector ?? found.setor_designado;
   const sector =
     baseRole === 'supervisor'
-      ? SECTORS.includes(found.sector)
-        ? found.sector
+      ? SECTORS.includes(rawSector)
+        ? rawSector
         : SECTORS[0]
       : null;
-  return { baseRole, sector, isRestrictedSession: true };
+  return { baseRole, sector, ativo: found.ativo !== false, isRestrictedSession: true };
 }
 
 /**
@@ -742,7 +749,7 @@ export function toYouTubeEmbedUrl(url) {
 }
 
 /**
- * Normaliza um objeto de estado carregado de localStorage ou arquivo .json.
+ * Normaliza um objeto de estado carregado de localStorage, Supabase ou arquivo .json.
  * @param {any} raw
  */
 export function normalizeState(raw) {
@@ -751,6 +758,8 @@ export function normalizeState(raw) {
 
   const existingSources = Array.isArray(raw.financeSources) ? raw.financeSources : [];
   const mergedSources = [...new Set([...DEFAULT_INCOME_SOURCES, ...existingSources.filter(Boolean)])];
+  const existingExpenseCats = Array.isArray(raw.expenseCategories) ? raw.expenseCategories : [];
+  const mergedExpenseCats = [...new Set([...DEFAULT_EXPENSE_CATEGORIES, ...existingExpenseCats.filter(Boolean)])];
 
   return {
     version: SCHEMA_VERSION,
@@ -770,17 +779,24 @@ export function normalizeState(raw) {
     emailPermissions:
       Array.isArray(raw.emailPermissions) && raw.emailPermissions.length > 0
         ? raw.emailPermissions.map((p) => {
-            const role = p?.baseRole === 'financeiro' ? 'admin' : p?.baseRole || 'visitante';
+            const role = normalizeRoleId(p?.baseRole ?? p?.role_base);
+            const rawSector = p?.sector ?? p?.setor_designado;
             const sector =
               role === 'supervisor'
-                ? SECTORS.includes(p?.sector)
-                  ? p.sector
+                ? SECTORS.includes(rawSector)
+                  ? rawSector
                   : SECTORS[0]
                 : null;
-            return { ...p, baseRole: role, sector };
+            return {
+              ...p,
+              baseRole: role,
+              sector,
+              ativo: p?.ativo !== false,
+            };
           })
         : seed.emailPermissions,
     financeSources: mergedSources,
+    expenseCategories: mergedExpenseCats,
     financeScenarios:
       Array.isArray(raw.financeScenarios) && raw.financeScenarios.length > 0
         ? raw.financeScenarios

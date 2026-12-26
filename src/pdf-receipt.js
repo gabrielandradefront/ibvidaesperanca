@@ -150,6 +150,33 @@ export async function normalizeReceiptToPdf(file, meta = {}) {
   }
 }
 
+export function dataUrlToPdfBlob(dataUrl) {
+  const parts = String(dataUrl || '').split(',');
+  const base64 = parts[1] || '';
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: 'application/pdf' });
+}
+
+/**
+ * Processa um arquivo JPG, JPEG, PNG ou PDF e retorna apenas o Blob PDF pronto para upload no Storage.
+ * @param {File} file
+ * @param {{ description?: string, date?: string, amount?: number }} [meta]
+ * @returns {Promise<{ ok: boolean, blob?: Blob, receipt?: any, error?: string }>}
+ */
+export async function normalizeReceiptToPdfBlob(file, meta = {}) {
+  const result = await normalizeReceiptToPdf(file, meta);
+  if (!result.ok || !result.receipt?.dataUrl) return result;
+  return {
+    ok: true,
+    blob: dataUrlToPdfBlob(result.receipt.dataUrl),
+    receipt: result.receipt,
+  };
+}
+
 /**
  * Converte dataURL em Blob para download/visualização segura.
  * @param {string} dataUrl

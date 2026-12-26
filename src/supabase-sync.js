@@ -1,116 +1,901 @@
 /**
- * IBVE Sistema — Camada isolada para futura integração com Supabase e deploy na Vercel.
+ * IBVE Sistema — Integração real com Supabase (supabase-sync.js)
  *
- * IMPORTANTE:
- * - Este módulo NÃO faz chamadas de rede enquanto o projeto operar em modo localStorage.
- * - Ao migrar para produção, configure as variáveis de ambiente na Vercel:
- *     VITE_SUPABASE_URL=https://seu-projeto.supabase.co
- *     VITE_SUPABASE_ANON_KEY=sua-chave-anon-publica
- * - Nunca armazene a service_role_key no frontend.
- *
- * Sugestão de tabelas PostgreSQL (Supabase):
- *   1. church_settings     (id, name, pix_key, pix_key_type, pix_holder, pix_bank, logo_url, updated_at)
- *   2. profiles            (id uuid references auth.users, role text, sector text, cell_id text, full_name text)
- *   3. cells               (id, name, sector, neighborhood, address, schedule, leader_name, leader_phone, fixed_members)
- *   4. cell_meetings       (id, cell_id references cells, meeting_date, fixed_members, present, notes, created_by)
- *   5. activities          (id, title, activity_date, time_label, location, category, status, description)
- *   6. membership_requests (id, full_name, phone, email, reason, origin_church, cell_interest, notes, status, decision_note)
- *   7. finance_entries     (id, entry_date, type, category, description, amount, created_by)
- *
- * Sugestão de políticas RLS (Row Level Security):
- *   - Público/Visitante (anon): SELECT em activities e cells (campos públicos); INSERT em membership_requests.
- *   - Líder: SELECT/INSERT em cell_meetings apenas onde cell_id = profiles.cell_id.
- *   - Supervisor: SELECT em cells e cell_meetings apenas onde sector = profiles.sector.
- *   - Pastor: SELECT consolidado em cells, cell_meetings, activities, finance_entries; UPDATE em membership_requests.
- *   - Admin (Assistente Financeiro): acesso completo a todas as tabelas com checagem role = 'admin'.
- *
- * Exemplo de vercel.json para SPA estático:
- *   {
- *     "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
- *   }
+ * - Importa @supabase/supabase-js@2 via CDN (esm.sh) com credenciais públicas apenas.
+ * - Nunca utiliza nem solicita service_role key no navegador.
+ * - Mantém o localStorage como cache/fallback offline seguro.
+ * - Conecta Supabase Auth à tabela `perfis_acesso` (`role_base`, `setor_designado`, `ativo`).
+ * - Conecta as tabelas reais:
+ *     perfis_acesso, celulas, atividades, inspire_school_aulas, solicitacoes_membro,
+ *     fontes_renda, categorias_gasto, lancamentos_financeiros, simulacoes_financeiras,
+ *     config_sistema.
+ * - Conecta os buckets do Supabase Storage:
+ *     - notas-fiscais-pdf (privado): sempre application/pdf em <ano>/<lancamento_id>.pdf
+ *     - midias-ibve (público): logo, vídeo/banner paisagem e capas (somente desenvolvedor)
  */
 
-export const SUPABASE_CONFIG = {
-  url: typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_SUPABASE_URL || '' : '',
-  anonKey: typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_SUPABASE_ANON_KEY || '' : '',
+import { SECTORS, normalizeRoleId, getRoleLevel } from './core.js';
+
+const SUPABASE_CDN_URL = 'https://esm.sh/@supabase/supabase-js@2';
+const DEFAULT_SUPABASE_URL = 'https://ydveostvoavvxgdejxza.supabase.co/rest/v1/';
+const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_7b5HTNMH485Ug0iOkjn0vA_czC_bXBe';
+
+export const STORAGE_BUCKETS = {
+  RECEIPTS_PRIVATE: 'notas-fiscais-pdf',
+  MEDIA_PUBLIC: 'midias-ibve',
 };
 
 /**
- * Indica se as variáveis de ambiente do Supabase já foram configuradas.
- * @returns {boolean}
+ * Normaliza a URL para a raiz do projeto (createClient adiciona /rest/v1, /auth/v1 e /storage/v1).
+ * @param {string} rawUrl
  */
+export function normalizeSupabaseProjectUrl(rawUrl) {
+  return String(rawUrl || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/rest\/v1$/i, '');
+}
+
+const envUrl =
+  typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_SUPABASE_URL || '' : '';
+const envAnon =
+  typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_SUPABASE_ANON_KEY || '' : '';
+
+export const SUPABASE_CONFIG = {
+  restUrl: envUrl || DEFAULT_SUPABASE_URL,
+  url: normalizeSupabaseProjectUrl(envUrl || DEFAULT_SUPABASE_URL),
+  anonKey: envAnon || DEFAULT_SUPABASE_ANON_KEY,
+};
+
+/** @type {Promise<any> | null} */
+let clientPromise = null;
+let cachedClient = null;
+let lastSyncInfo = {
+  connected: false,
+  authenticated: false,
+  lastSyncedAt: null,
+  lastError: null,
+};
+
 export function isSupabaseConfigured() {
   return Boolean(SUPABASE_CONFIG.url && SUPABASE_CONFIG.anonKey);
 }
 
 /**
- * Retorna um resumo legível do estado de integração para exibição nas configurações.
+ * Inicializa (singleton lazy) o cliente oficial @supabase/supabase-js@2 via CDN esm.sh.
+ * @returns {Promise<any | null>}
  */
+export async function getSupabaseClient() {
+  if (!isSupabaseConfigured()) return null;
+  if (cachedClient) return cachedClient;
+  if (!clientPromise) {
+    clientPromise = (async () => {
+      try {
+        const mod = await import(/* @vite-ignore */ SUPABASE_CDN_URL);
+        if (!mod || typeof mod.createClient !== 'function') {
+          throw new Error('Falha ao carregar createClient de @supabase/supabase-js@2.');
+        }
+        const client = mod.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey, {
+          auth: {
+            persistSession: true,
+            autoRefreshToken: true,
+            detectSessionInUrl: true,
+          },
+        });
+        cachedClient = client;
+        lastSyncInfo = { ...lastSyncInfo, connected: true, lastError: null };
+        return client;
+      } catch (err) {
+        lastSyncInfo = {
+          ...lastSyncInfo,
+          connected: false,
+          lastError: err instanceof Error ? err.message : 'CDN do Supabase indisponível.',
+        };
+        clientPromise = null;
+        return null;
+      }
+    })();
+  }
+  return clientPromise;
+}
+
 export function getSyncStatus() {
   if (!isSupabaseConfigured()) {
     return {
       mode: 'local',
-      label: 'Operando em armazenamento local (localStorage)',
-      description:
-        'A camada supabase-sync.js está pronta e isolada. Quando o projeto for conectado ao Supabase Auth + RLS e publicado na Vercel, a persistência será migrada sem alterar as telas.',
+      label: 'Armazenamento local (localStorage)',
+      description: 'Sem credenciais públicas do Supabase configuradas.',
     };
   }
-
+  if (lastSyncInfo.authenticated) {
+    return {
+      mode: 'online',
+      label: 'Conectado ao Supabase (Auth + RLS)',
+      description: lastSyncInfo.lastSyncedAt
+        ? `Última sincronização: ${lastSyncInfo.lastSyncedAt}. Cache local mantido como fallback offline.`
+        : 'Sessão autenticada ativa com fallback local em caso de perda de conexão.',
+    };
+  }
   return {
     mode: 'ready',
-    label: 'Variáveis Supabase detectadas (aguardando ativação)',
-    description:
-      'Defina a inicialização do cliente @supabase/supabase-js neste módulo para habilitar login real e sincronização com RLS.',
+    label: 'Supabase configurado (modo visitante / cache local)',
+    description: lastSyncInfo.lastError
+      ? `Usando cache offline temporariamente: ${lastSyncInfo.lastError}`
+      : 'Entre com seu e-mail para sincronizar tabelas protegidas por RLS e uploads no Storage.',
   };
 }
 
-/**
- * Stub de autenticação futura via Supabase Auth.
- * @param {string} _email
- * @param {string} _password
- */
-export async function signInWithSupabase(_email, _password) {
+/* -------------------------------------------------------------------------- */
+/* Auth + perfis_acesso                                                       */
+/* -------------------------------------------------------------------------- */
+
+function mapPerfilRow(row) {
+  if (!row) return null;
+  const baseRole = normalizeRoleId(row.role_base ?? row.baseRole ?? row.role);
+  const rawSector = row.setor_designado ?? row.sector ?? null;
+  const sector =
+    baseRole === 'supervisor'
+      ? SECTORS.includes(rawSector)
+        ? rawSector
+        : SECTORS[0]
+      : null;
   return {
-    ok: false,
-    reason: 'Supabase Auth ainda não ativado neste ambiente local.',
+    id: row.id ?? row.user_id ?? row.email,
+    user_id: row.user_id ?? null,
+    email: String(row.email || '').trim().toLowerCase(),
+    role_base: baseRole,
+    baseRole,
+    setor_designado: sector,
+    sector,
+    ativo: row.ativo !== false,
+    nome: row.nome ?? row.full_name ?? '',
   };
 }
 
 /**
- * Stub de envio do estado local para tabelas remotas (migração assistida).
- * @param {any} _localState
+ * Busca o perfil em `perfis_acesso` por user_id ou email.
+ * @param {any} client
+ * @param {{ id?: string, email?: string }} user
  */
-export async function pushLocalSnapshotToSupabase(_localState) {
-  if (!isSupabaseConfigured()) {
-    return {
-      ok: false,
-      reason: 'Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY antes de sincronizar.',
-    };
+export async function fetchAccessProfile(client, user) {
+  if (!client || !user) return { ok: false, error: 'Sessão inválida.' };
+  const email = String(user.email || '').trim().toLowerCase();
+
+  try {
+    let query = client.from('perfis_acesso').select('*').limit(1);
+    if (email) {
+      query = query.ilike('email', email);
+    } else if (user.id) {
+      query = query.eq('id', user.id);
+    }
+    const { data, error } = await query.maybeSingle();
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    if (!data && user.id) {
+      const retry = await client
+        .from('perfis_acesso')
+        .select('*')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (retry.error) return { ok: false, error: retry.error.message };
+      if (!retry.data) {
+        return {
+          ok: true,
+          profile: {
+            id: user.id,
+            email,
+            role_base: 'visitante',
+            baseRole: 'visitante',
+            setor_designado: null,
+            sector: null,
+            ativo: true,
+          },
+        };
+      }
+      return { ok: true, profile: mapPerfilRow(retry.data) };
+    }
+    if (!data) {
+      return {
+        ok: true,
+        profile: {
+          id: user.id || email,
+          email,
+          role_base: 'visitante',
+          baseRole: 'visitante',
+          setor_designado: null,
+          sector: null,
+          ativo: true,
+        },
+      };
+    }
+    return { ok: true, profile: mapPerfilRow(data) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Erro ao consultar perfis_acesso.' };
+  }
+}
+
+export async function signInWithSupabase(email, password) {
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, error: 'Cliente Supabase indisponível (offline ou bloqueado).' };
   }
 
-  // Ponto de extensão:
-  // const supabase = createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey);
-  // await supabase.from('cells').upsert(mapCells(_localState.cells));
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || !password) {
+    return { ok: false, error: 'Informe e-mail e senha.' };
+  }
+
+  try {
+    const { data, error } = await client.auth.signInWithPassword({
+      email: cleanEmail,
+      password,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+
+    const user = data?.user;
+    const profileRes = await fetchAccessProfile(client, user);
+    if (!profileRes.ok) {
+      lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: profileRes.error };
+      return {
+        ok: true,
+        user: {
+          id: user?.id || cleanEmail,
+          email: cleanEmail,
+          role_base: 'visitante',
+          setor_designado: null,
+          ativo: true,
+        },
+        warning: `Autenticado, mas não foi possível ler perfis_acesso: ${profileRes.error}`,
+      };
+    }
+
+    const profile = profileRes.profile;
+    if (profile.ativo === false) {
+      await client.auth.signOut();
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false };
+      return { ok: false, error: 'Este perfil está desativado em perfis_acesso.' };
+    }
+
+    lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: null };
+    return {
+      ok: true,
+      user: {
+        id: user?.id || profile.id,
+        email: cleanEmail,
+        role_base: profile.role_base,
+        setor_designado: profile.setor_designado,
+        ativo: profile.ativo,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Erro ao autenticar.' };
+  }
+}
+
+export async function signOutSupabase() {
+  const client = await getSupabaseClient();
+  if (client) {
+    try {
+      await client.auth.signOut();
+    } catch {
+      // ignora erro de rede ao sair
+    }
+  }
+  lastSyncInfo = { ...lastSyncInfo, authenticated: false };
+  return { ok: true };
+}
+
+export async function getCurrentSupabaseSession() {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, user: null };
+
+  try {
+    const { data, error } = await client.auth.getSession();
+    if (error || !data?.session?.user) {
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false };
+      return { ok: true, user: null };
+    }
+    const authUser = data.session.user;
+    const profileRes = await fetchAccessProfile(client, authUser);
+    if (!profileRes.ok) {
+      lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: profileRes.error };
+      return {
+        ok: true,
+        user: {
+          id: authUser.id,
+          email: String(authUser.email || '').toLowerCase(),
+          role_base: 'visitante',
+          setor_designado: null,
+          ativo: true,
+        },
+        warning: profileRes.error,
+      };
+    }
+
+    if (profileRes.profile.ativo === false) {
+      await client.auth.signOut();
+      lastSyncInfo = { ...lastSyncInfo, authenticated: false };
+      return { ok: true, user: null, deactivated: true };
+    }
+
+    lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: null };
+    return {
+      ok: true,
+      user: {
+        id: authUser.id,
+        email: String(authUser.email || profileRes.profile.email).toLowerCase(),
+        role_base: profileRes.profile.role_base,
+        setor_designado: profileRes.profile.setor_designado,
+        ativo: profileRes.profile.ativo,
+      },
+    };
+  } catch (err) {
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      lastError: err instanceof Error ? err.message : 'Erro ao restaurar sessão.',
+    };
+    return { ok: false, user: null };
+  }
+}
+
+export async function onSupabaseAuthChange(callback) {
+  const client = await getSupabaseClient();
+  if (!client) return () => {};
+  const { data } = client.auth.onAuthStateChange((_event, session) => {
+    callback(session);
+  });
+  return () => data?.subscription?.unsubscribe?.();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mapeamento das 10 tabelas reais                                            */
+/* -------------------------------------------------------------------------- */
+
+function mapCelulaFromRemote(row) {
   return {
-    ok: false,
-    reason: 'Ative o cliente @supabase/supabase-js em src/supabase-sync.js para concluir o envio.',
+    id: row.id,
+    name: row.nome ?? row.name ?? 'Célula',
+    sector: row.setor ?? row.sector ?? 'Azul',
+    neighborhood: row.bairro ?? row.neighborhood ?? '',
+    address: row.endereco ?? row.address ?? '',
+    schedule: row.horario ?? row.dia_horario ?? row.schedule ?? '',
+    leaderName: row.lider_nome ?? row.leader_name ?? '',
+    leaderPhone: row.lider_whatsapp ?? row.leader_phone ?? '',
+    fixedMembers: Number(row.membros_fixos ?? row.fixed_members ?? 0),
+    meetings: Array.isArray(row.encontros ?? row.meetings) ? row.encontros ?? row.meetings : [],
   };
 }
 
-/**
- * Mapeamento de referência para futura sincronização de células com RLS.
- * @param {any[]} cells
- */
 export function mapCellsForRemote(cells) {
   return (cells || []).map((cell) => ({
     id: cell.id,
-    name: cell.name,
-    sector: cell.sector,
-    neighborhood: cell.neighborhood,
-    address: cell.address,
-    schedule: cell.schedule,
-    leader_name: cell.leaderName,
-    leader_phone: cell.leaderPhone,
-    fixed_members: Number(cell.fixedMembers || 0),
+    nome: cell.name,
+    setor: cell.sector,
+    bairro: cell.neighborhood,
+    endereco: cell.address,
+    horario: cell.schedule,
+    lider_nome: cell.leaderName,
+    lider_whatsapp: cell.leaderPhone,
+    membros_fixos: Number(cell.fixedMembers || 0),
+    encontros: Array.isArray(cell.meetings) ? cell.meetings : [],
   }));
+}
+
+function mapAtividadeFromRemote(row) {
+  return {
+    id: row.id,
+    title: row.titulo ?? row.title ?? '',
+    date: row.data ?? row.activity_date ?? row.date ?? '',
+    time: row.horario ?? row.time_label ?? row.time ?? '',
+    location: row.local ?? row.location ?? '',
+    category: row.categoria ?? row.category ?? 'Culto',
+    tag: row.tag ?? (row.inspire ? 'Inspire' : ''),
+    status: row.status ?? 'futura',
+    description: row.descricao ?? row.description ?? '',
+    imageUrl: row.capa_url ?? row.image_url ?? row.imageUrl ?? '',
+  };
+}
+
+function mapAtividadeToRemote(act) {
+  return {
+    id: act.id,
+    titulo: act.title,
+    data: act.date,
+    horario: act.time,
+    local: act.location,
+    categoria: act.category,
+    tag: act.tag || '',
+    status: act.status || 'futura',
+    descricao: act.description || '',
+    capa_url: act.imageUrl || '',
+  };
+}
+
+function mapAulaFromRemote(row) {
+  return {
+    id: row.id,
+    title: row.titulo ?? row.title ?? '',
+    summary: row.resumo ?? row.descricao ?? row.summary ?? '',
+    youtubeUrl: row.youtube_url ?? row.video_url ?? '',
+    coverUrl: row.capa_url ?? row.cover_url ?? '',
+    ordem: Number(row.ordem ?? 0),
+  };
+}
+
+function mapSolicitacaoFromRemote(row) {
+  return {
+    id: row.id,
+    fullName: row.nome_completo ?? row.full_name ?? '',
+    phone: row.telefone ?? row.phone ?? '',
+    email: row.email ?? '',
+    reason: row.motivo ?? row.forma_entrada ?? row.reason ?? '',
+    originChurch: row.igreja_origem ?? row.origin_church ?? '',
+    cellInterest: row.celula_interesse ?? row.cell_interest ?? '',
+    notes: row.observacoes ?? row.notes ?? '',
+    status: row.status ?? 'pendente',
+    createdAt: row.created_at ? String(row.created_at).slice(0, 10) : row.data ?? '',
+    decisionNote: row.parecer ?? row.decision_note ?? '',
+  };
+}
+
+function mapLancamentoFromRemote(row) {
+  const receiptPath = row.nota_fiscal_path ?? row.comprovante_path ?? row.receipt_path ?? '';
+  return {
+    id: row.id,
+    type: row.tipo ?? row.type ?? 'entrada',
+    date: row.data ?? row.entry_date ?? row.date ?? '',
+    category: row.categoria ?? row.fonte ?? row.category ?? '',
+    costType:
+      (row.tipo ?? row.type) === 'saida'
+        ? row.natureza_gasto ?? row.cost_type ?? 'flexivel'
+        : null,
+    description: row.descricao ?? row.description ?? '',
+    amount: Number(row.valor ?? row.amount ?? 0),
+    receipt: receiptPath
+      ? {
+          fileName: row.nota_fiscal_nome ?? `${row.id}.pdf`,
+          mimeType: 'application/pdf',
+          storagePath: receiptPath,
+          bucket: STORAGE_BUCKETS.RECEIPTS_PRIVATE,
+          convertedToPdf: true,
+        }
+      : null,
+  };
+}
+
+function mapSimulacaoFromRemote(row) {
+  return {
+    id: row.id,
+    name: row.nome ?? row.name ?? 'Cenário',
+    months: Number(row.meses ?? row.months ?? 6),
+    startingBalance: Number(row.saldo_inicial ?? row.starting_balance ?? 0),
+    sources: row.fontes ?? row.sources ?? {},
+    fixedExpenses: Number(row.gastos_fixos ?? row.fixed_expenses ?? 0),
+    flexibleExpenses: Number(row.gastos_flexiveis ?? row.flexible_expenses ?? 0),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Leitura consolidada respeitando papel/escopo                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Carrega o snapshot remoto das tabelas permitidas pelo RLS e papel atual.
+ * Qualquer tabela bloqueada/indisponível é registrada em `errors` sem quebrar a tela.
+ * @param {{ baseRole?: string, sector?: string | null }} scope
+ */
+export async function loadRemoteSnapshot(scope = {}) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, patch: null, errors: ['Cliente Supabase indisponível.'] };
+
+  const baseRole = normalizeRoleId(scope.baseRole || 'visitante');
+  const level = getRoleLevel(baseRole);
+  const sector = baseRole === 'supervisor' && SECTORS.includes(scope.sector) ? scope.sector : null;
+
+  const patch = {};
+  const errors = [];
+
+  const safeQuery = async (table, builder, mapper) => {
+    try {
+      const { data, error } = await builder;
+      if (error) {
+        errors.push(`${table}: ${error.message}`);
+        return null;
+      }
+      return Array.isArray(data) ? data.map(mapper) : mapper(data);
+    } catch (err) {
+      errors.push(`${table}: ${err instanceof Error ? err.message : 'erro'}`);
+      return null;
+    }
+  };
+
+  // config_sistema (público/autenticado)
+  const cfgRows = await safeQuery('config_sistema', client.from('config_sistema').select('*').limit(1), (r) => r);
+  if (cfgRows && cfgRows[0]) {
+    patch.church = {
+      pixKey: cfgRows[0].chave_pix ?? cfgRows[0].pix_key,
+      pixKeyType: cfgRows[0].tipo_chave_pix ?? cfgRows[0].pix_key_type,
+      pixHolder: cfgRows[0].titular_pix ?? cfgRows[0].pix_holder,
+      pixBank: cfgRows[0].banco_pix ?? cfgRows[0].pix_bank,
+      logoDataUrl: cfgRows[0].logo_url ?? null,
+      bannerVideoUrl: cfgRows[0].banner_video_url ?? cfgRows[0].banner_url ?? '',
+    };
+    patch.inspireSchoolYoutubeUrl = cfgRows[0].inspire_youtube_url ?? '';
+  }
+
+  // celulas (filtradas por setor_designado quando supervisor)
+  let celulasQuery = client.from('celulas').select('*');
+  if (sector) {
+    celulasQuery = celulasQuery.eq('setor', sector);
+  }
+  const celulas = await safeQuery('celulas', celulasQuery, mapCelulaFromRemote);
+  if (celulas) patch.cells = celulas;
+
+  // atividades
+  const atividades = await safeQuery('atividades', client.from('atividades').select('*'), mapAtividadeFromRemote);
+  if (atividades) patch.activities = atividades;
+
+  // inspire_school_aulas (somente a partir de lider via cascata)
+  if (level >= getRoleLevel('lider')) {
+    const aulas = await safeQuery(
+      'inspire_school_aulas',
+      client.from('inspire_school_aulas').select('*'),
+      mapAulaFromRemote
+    );
+    if (aulas) patch.inspireTracks = aulas;
+  }
+
+  // Financeiro (somente financeiro, pastor ou desenvolvedor)
+  if (level >= getRoleLevel('financeiro')) {
+    const fontes = await safeQuery(
+      'fontes_renda',
+      client.from('fontes_renda').select('*'),
+      (r) => r.nome ?? r.name
+    );
+    if (fontes) patch.financeSources = fontes.filter(Boolean);
+
+    const cats = await safeQuery(
+      'categorias_gasto',
+      client.from('categorias_gasto').select('*'),
+      (r) => r.nome ?? r.name
+    );
+    if (cats) patch.expenseCategories = cats.filter(Boolean);
+
+    const lancamentos = await safeQuery(
+      'lancamentos_financeiros',
+      client.from('lancamentos_financeiros').select('*'),
+      mapLancamentoFromRemote
+    );
+    if (lancamentos) patch.financeTransactions = lancamentos;
+
+    const simulacoes = await safeQuery(
+      'simulacoes_financeiras',
+      client.from('simulacoes_financeiras').select('*'),
+      mapSimulacaoFromRemote
+    );
+    if (simulacoes) patch.financeScenarios = simulacoes;
+
+    const solicitacoes = await safeQuery(
+      'solicitacoes_membro',
+      client.from('solicitacoes_membro').select('*'),
+      mapSolicitacaoFromRemote
+    );
+    if (solicitacoes) patch.membershipRequests = solicitacoes;
+  }
+
+  // perfis_acesso (somente desenvolvedor)
+  if (level >= getRoleLevel('desenvolvedor')) {
+    const perfis = await safeQuery(
+      'perfis_acesso',
+      client.from('perfis_acesso').select('*'),
+      mapPerfilRow
+    );
+    if (perfis) patch.emailPermissions = perfis.filter(Boolean);
+  }
+
+  lastSyncInfo = {
+    ...lastSyncInfo,
+    lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    lastError: errors.length > 0 ? errors[0] : null,
+  };
+
+  return { ok: errors.length === 0 || Object.keys(patch).length > 0, patch, errors };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Operações CRUD nas tabelas reais                                           */
+/* -------------------------------------------------------------------------- */
+
+export async function upsertPerfilAcesso(perfil) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline (salvo apenas no cache local).' };
+  const role_base = normalizeRoleId(perfil.baseRole ?? perfil.role_base);
+  const rawSector = perfil.sector ?? perfil.setor_designado;
+  if (role_base === 'supervisor' && !SECTORS.includes(rawSector)) {
+    return { ok: false, error: 'Setor designado obrigatório para Supervisor (Azul, Verde ou Vermelho).' };
+  }
+  const payload = {
+    id: perfil.id,
+    email: String(perfil.email || '').trim().toLowerCase(),
+    role_base,
+    setor_designado: role_base === 'supervisor' ? rawSector : null,
+    ativo: perfil.ativo !== false,
+  };
+  const { error } = await client.from('perfis_acesso').upsert(payload, { onConflict: 'email' });
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deletePerfilAcesso(idOrEmail) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const isEmail = String(idOrEmail || '').includes('@');
+  const { error } = isEmail
+    ? await client.from('perfis_acesso').delete().eq('email', String(idOrEmail).toLowerCase())
+    : await client.from('perfis_acesso').delete().eq('id', idOrEmail);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function upsertCelula(cell) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const [row] = mapCellsForRemote([cell]);
+  const { error } = await client.from('celulas').upsert(row);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteCelula(id) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('celulas').delete().eq('id', id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function upsertAtividade(act) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('atividades').upsert(mapAtividadeToRemote(act));
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteAtividade(id) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('atividades').delete().eq('id', id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function upsertInspireAula(aula) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const payload = {
+    id: aula.id,
+    titulo: aula.title,
+    resumo: aula.summary || '',
+    youtube_url: aula.youtubeUrl || '',
+    capa_url: aula.coverUrl || '',
+    ordem: Number(aula.ordem || 0),
+  };
+  const { error } = await client.from('inspire_school_aulas').upsert(payload);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteInspireAula(id) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('inspire_school_aulas').delete().eq('id', id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function insertSolicitacaoMembro(req) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const payload = {
+    id: req.id,
+    nome_completo: req.fullName,
+    telefone: req.phone,
+    email: req.email || null,
+    motivo: req.reason,
+    igreja_origem: req.originChurch || null,
+    celula_interesse: req.cellInterest || null,
+    observacoes: req.notes || null,
+    status: req.status || 'pendente',
+  };
+  const { error } = await client.from('solicitacoes_membro').insert(payload);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function updateSolicitacaoMembro(id, patch) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const payload = {
+    status: patch.status,
+    parecer: patch.decisionNote || '',
+  };
+  const { error } = await client.from('solicitacoes_membro').update(payload).eq('id', id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function insertFonteRenda(nome) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('fontes_renda').insert({ nome });
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteFonteRenda(nome) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('fontes_renda').delete().eq('nome', nome);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function insertCategoriaGasto(nome) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('categorias_gasto').insert({ nome });
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteCategoriaGasto(nome) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('categorias_gasto').delete().eq('nome', nome);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function upsertLancamentoFinanceiro(tx) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const payload = {
+    id: tx.id,
+    tipo: tx.type,
+    data: tx.date,
+    categoria: tx.category,
+    natureza_gasto: tx.type === 'saida' ? tx.costType || 'flexivel' : null,
+    descricao: tx.description,
+    valor: Number(tx.amount || 0),
+    nota_fiscal_path: tx.receipt?.storagePath || null,
+    nota_fiscal_nome: tx.receipt?.fileName || null,
+  };
+  const { error } = await client.from('lancamentos_financeiros').upsert(payload);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteLancamentoFinanceiro(id) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('lancamentos_financeiros').delete().eq('id', id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function upsertSimulacaoFinanceira(scen) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const payload = {
+    id: scen.id,
+    nome: scen.name,
+    meses: Number(scen.months || 6),
+    saldo_inicial: Number(scen.startingBalance || 0),
+    fontes: scen.sources || {},
+    gastos_fixos: Number(scen.fixedExpenses || 0),
+    gastos_flexiveis: Number(scen.flexibleExpenses || 0),
+  };
+  const { error } = await client.from('simulacoes_financeiras').upsert(payload);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function deleteSimulacaoFinanceira(id) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const { error } = await client.from('simulacoes_financeiras').delete().eq('id', id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function saveConfigSistema(church, inspireYoutubeUrl = '') {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const payload = {
+    id: 'principal',
+    chave_pix: church.pixKey,
+    tipo_chave_pix: church.pixKeyType,
+    titular_pix: church.pixHolder,
+    banco_pix: church.pixBank,
+    logo_url: church.logoDataUrl && !String(church.logoDataUrl).startsWith('data:') ? church.logoDataUrl : null,
+    banner_video_url: church.bannerVideoUrl || '',
+    inspire_youtube_url: inspireYoutubeUrl || '',
+  };
+  const { error } = await client.from('config_sistema').upsert(payload);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Supabase Storage: notas-fiscais-pdf (privado) e midias-ibve (público)      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Envia nota fiscal normalizada em PDF para o bucket privado `notas-fiscais-pdf`
+ * exatamente no caminho `<ano>/<lancamento_id>.pdf`.
+ * @param {Blob} pdfBlob
+ * @param {string | number} year
+ * @param {string} lancamentoId
+ */
+export async function uploadNotaFiscalPdf(pdfBlob, year, lancamentoId) {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+  const safeYear = String(year || new Date().getFullYear()).replace(/\D/g, '').slice(0, 4) || String(new Date().getFullYear());
+  const safeId = String(lancamentoId || 'sem-id').replace(/[^a-zA-Z0-9_-]/g, '');
+  const storagePath = `${safeYear}/${safeId}.pdf`;
+
+  const { error } = await client.storage
+    .from(STORAGE_BUCKETS.RECEIPTS_PRIVATE)
+    .upload(storagePath, pdfBlob, {
+      contentType: 'application/pdf',
+      upsert: true,
+    });
+
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true, storagePath, bucket: STORAGE_BUCKETS.RECEIPTS_PRIVATE };
+}
+
+/**
+ * Gera URL assinada temporária para leitura do PDF no bucket privado `notas-fiscais-pdf`.
+ * @param {string} storagePath
+ * @param {number} [expiresInSeconds]
+ */
+export async function getNotaFiscalSignedUrl(storagePath, expiresInSeconds = 300) {
+  const client = await getSupabaseClient();
+  if (!client || !storagePath) return { ok: false, error: 'Offline.' };
+  const { data, error } = await client.storage
+    .from(STORAGE_BUCKETS.RECEIPTS_PRIVATE)
+    .createSignedUrl(storagePath, expiresInSeconds);
+  if (error || !data?.signedUrl) {
+    return { ok: false, error: error?.message || 'Não foi possível gerar link assinado.' };
+  }
+  return { ok: true, signedUrl: data.signedUrl };
+}
+
+/**
+ * Envia logo, banner/vídeo paisagem ou capas para o bucket público `midias-ibve`.
+ * Permitido apenas para o perfil `desenvolvedor` (e validado também pelas políticas do Storage).
+ * @param {File | Blob} file
+ * @param {'logos' | 'banners' | 'capas'} folder
+ * @param {string} fileName
+ * @param {string} activeBaseRole
+ */
+export async function uploadMidiaIbve(file, folder, fileName, activeBaseRole) {
+  if (normalizeRoleId(activeBaseRole) !== 'desenvolvedor') {
+    return { ok: false, error: 'Upload em midias-ibve permitido apenas para o perfil Desenvolvedor.' };
+  }
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, error: 'Offline.' };
+
+  const safeFolder = ['logos', 'banners', 'capas'].includes(folder) ? folder : 'capas';
+  const safeName = String(fileName || `midia-${Date.now()}`)
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const storagePath = `${safeFolder}/${safeName}`;
+
+  const { error } = await client.storage
+    .from(STORAGE_BUCKETS.MEDIA_PUBLIC)
+    .upload(storagePath, file, {
+      contentType: file.type || undefined,
+      upsert: true,
+    });
+
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+
+  const { data } = client.storage.from(STORAGE_BUCKETS.MEDIA_PUBLIC).getPublicUrl(storagePath);
+  return {
+    ok: true,
+    storagePath,
+    publicUrl: data?.publicUrl || '',
+    bucket: STORAGE_BUCKETS.MEDIA_PUBLIC,
+  };
 }

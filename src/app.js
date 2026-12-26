@@ -12,9 +12,9 @@ import {
   ALERT_RULES,
   DEFAULT_INCOME_SOURCES,
   DEFAULT_EXPENSE_CATEGORIES,
+  normalizeRoleId,
   getRoleLevel,
   getAllowedRolesForBase,
-  resolveBaseRoleForEmail,
   resolveScopeForEmail,
   toYouTubeEmbedUrl,
   loadState,
@@ -32,11 +32,40 @@ import {
   buildWhatsAppUrl,
 } from './core.js';
 import { icon, ibveEmblemSvg } from './icons.js';
-import { getSyncStatus } from './supabase-sync.js';
-import { normalizeReceiptToPdf, downloadReceiptPdf } from './pdf-receipt.js';
+import {
+  getSyncStatus,
+  signInWithSupabase,
+  signOutSupabase,
+  getCurrentSupabaseSession,
+  onSupabaseAuthChange,
+  loadRemoteSnapshot,
+  upsertPerfilAcesso,
+  deletePerfilAcesso,
+  upsertCelula,
+  deleteCelula,
+  upsertAtividade,
+  deleteAtividade,
+  upsertInspireAula,
+  deleteInspireAula,
+  insertSolicitacaoMembro,
+  updateSolicitacaoMembro,
+  insertFonteRenda,
+  deleteFonteRenda,
+  insertCategoriaGasto,
+  deleteCategoriaGasto,
+  upsertLancamentoFinanceiro,
+  deleteLancamentoFinanceiro,
+  upsertSimulacaoFinanceira,
+  deleteSimulacaoFinanceira,
+  saveConfigSistema,
+  uploadNotaFiscalPdf,
+  getNotaFiscalSignedUrl,
+  uploadMidiaIbve,
+} from './supabase-sync.js';
+import { normalizeReceiptToPdfBlob, downloadReceiptPdf } from './pdf-receipt.js';
 
 /* -------------------------------------------------------------------------- */
-/* Estado de UI (sessão local)                                                */
+/* Estado de UI (sessão local + Supabase Auth)                                */
 /* -------------------------------------------------------------------------- */
 
 let appState = loadState();
@@ -44,7 +73,10 @@ let appState = loadState();
 const ui = {
   role: 'visitante',
   tab: 'inicio',
-  sessionEmail: '', // vazio = modo demonstração irrestrito; preenchido = aplica cascata por e-mail
+  authUser: null, // { id, email, role_base, setor_designado, ativo } quando autenticado via Supabase Auth
+  authLoading: false,
+  syncing: false,
+  sessionEmail: '', // simulador offline (apenas quando não há sessão real Supabase Auth)
   bannerPlaying: true,
   // Filtros
   cellSearch: '',
@@ -71,13 +103,6 @@ const TABS_BY_ROLE = {
     { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
     { id: 'membresia', label: 'Membresia', icon: 'userPlus' },
   ],
-  membro: [
-    { id: 'inicio', label: 'Início', icon: 'home' },
-    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
-    { id: 'celulas', label: 'Células', icon: 'users' },
-    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
-    { id: 'membresia', label: 'Membresia', icon: 'userPlus' },
-  ],
   lider: [
     { id: 'celula', label: 'Minha Célula', icon: 'users' },
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
@@ -89,18 +114,25 @@ const TABS_BY_ROLE = {
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
     { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
   ],
-  admin: [
+  financeiro: [
     { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
     { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
     { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
-    { id: 'config', label: 'Configurações', icon: 'settings' },
   ],
   pastor: [
     { id: 'executivo', label: 'Visão Geral', icon: 'barChart' },
     { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
     { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
+  ],
+  desenvolvedor: [
+    { id: 'config', label: 'Configurações', icon: 'settings' },
+    { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
+    { id: 'atividades', label: 'Atividades', icon: 'calendar' },
+    { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
+    { id: 'executivo', label: 'Visão Geral', icon: 'barChart' },
     { id: 'inspire-school', label: 'Inspire School', icon: 'bookOpen' },
   ],
 };
@@ -139,7 +171,17 @@ function sectorBadge(sector) {
 }
 
 function getActiveScope() {
-  return resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail);
+  if (ui.authUser) {
+    const baseRole = normalizeRoleId(ui.authUser.role_base);
+    const rawSector = ui.authUser.setor_designado;
+    const sector = baseRole === 'supervisor' && SECTORS.includes(rawSector) ? rawSector : null;
+    return { baseRole, sector, ativo: ui.authUser.ativo !== false, isRestrictedSession: true, isSupabaseAuth: true };
+  }
+  return { ...resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail), isSupabaseAuth: false };
+}
+
+function isDeveloper() {
+  return getActiveScope().baseRole === 'desenvolvedor';
 }
 
 function getLockedSector() {
@@ -157,13 +199,64 @@ function getScopedCells() {
 
 const DENSITY_BY_ROLE = {
   visitante: 'editorial',
-  membro: 'editorial',
   lider: 'pratico',
   supervisor: 'monitoramento',
   financeiro: 'sobrio',
-  admin: 'sobrio', // Assistente Financeiro
   pastor: 'executivo',
+  desenvolvedor: 'executivo',
 };
+
+function notifyRemoteResult(res, offlineLabel) {
+  if (!res || res.ok) return;
+  if (res.error === 'Offline.' || String(res.error || '').startsWith('Offline')) {
+    if (offlineLabel) showToast(offlineLabel);
+    return;
+  }
+  // Aviso discreto caso RLS ou esquema do banco recusem escrita (cache local permanece salvo)
+  showToast(`Sincronização Supabase: ${res.error}`, 'error');
+}
+
+async function syncFromSupabase(silent = false) {
+  if (ui.syncing) return;
+  ui.syncing = true;
+  const scope = getActiveScope();
+  const res = await loadRemoteSnapshot(scope);
+  ui.syncing = false;
+  if (res.patch && Object.keys(res.patch).length > 0) {
+    const nextChurch = res.patch.church
+      ? {
+          ...appState.church,
+          ...Object.fromEntries(
+            Object.entries(res.patch.church).filter(([, v]) => v !== undefined && v !== null && v !== '')
+          ),
+        }
+      : appState.church;
+    const nextInspire = {
+      ...(appState.inspireSchool || {}),
+      ...(res.patch.inspireSchoolYoutubeUrl !== undefined ? { youtubeUrl: res.patch.inspireSchoolYoutubeUrl } : {}),
+      ...(res.patch.inspireTracks ? { tracks: res.patch.inspireTracks } : {}),
+    };
+    persist({
+      ...appState,
+      ...(res.patch.cells ? { cells: res.patch.cells } : {}),
+      ...(res.patch.activities ? { activities: res.patch.activities } : {}),
+      ...(res.patch.financeSources ? { financeSources: res.patch.financeSources } : {}),
+      ...(res.patch.expenseCategories ? { expenseCategories: res.patch.expenseCategories } : {}),
+      ...(res.patch.financeTransactions ? { financeTransactions: res.patch.financeTransactions } : {}),
+      ...(res.patch.financeScenarios ? { financeScenarios: res.patch.financeScenarios } : {}),
+      ...(res.patch.membershipRequests ? { membershipRequests: res.patch.membershipRequests } : {}),
+      ...(res.patch.emailPermissions ? { emailPermissions: res.patch.emailPermissions } : {}),
+      church: nextChurch,
+      inspireSchool: nextInspire,
+    });
+    if (!silent) {
+      showToast('Dados sincronizados com o Supabase.', 'success');
+    }
+    renderApp();
+  } else if (!silent && res.errors?.length) {
+    showToast(`Supabase offline ou RLS bloqueado: usando cache local.`, 'default');
+  }
+}
 
 function syncBodyDensity(roleId) {
   const density = DENSITY_BY_ROLE[roleId] || 'editorial';
@@ -913,6 +1006,7 @@ function renderFinanceView(canEdit = false) {
     .reduce((s, t) => s + Number(t.amount || 0), 0);
 
   const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
+  const expenseCats = appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
   const sorted = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
   const filtered =
     ui.financeFilter === 'todos' ? sorted : sorted.filter((t) => t.type === ui.financeFilter);
@@ -969,36 +1063,67 @@ function renderFinanceView(canEdit = false) {
       <details class="collapsible">
         <summary>
           <div class="summary-left">
-            <span class="summary-title">${icon('wallet', 16)} Fontes de entrada</span>
-            <span class="summary-sub">${sources.length} fonte(s) ativa(s)</span>
+            <span class="summary-title">${icon('wallet', 16)} Fontes de entrada e categorias de gasto</span>
+            <span class="summary-sub">${sources.length} fonte(s) · ${expenseCats.length} categoria(s)</span>
           </div>
           <span class="summary-chevron">${icon('chevronDown', 18)}</span>
         </summary>
         <div class="collapsible-body stack-md" style="padding-top:14px;">
-          <div class="source-chip-list">
-            ${sources
-              .map((src) => {
-                const isDefault = DEFAULT_INCOME_SOURCES.includes(src);
-                return `
-                  <span class="source-chip">
-                    <span>${escapeHtml(src)}</span>
-                    ${
-                      !isDefault
-                        ? `<button type="button" data-action="remove-finance-source" data-value="${escapeHtml(src)}" aria-label="Remover fonte ${escapeHtml(src)}">${icon('x', 12)}</button>`
-                        : ''
-                    }
-                  </span>
-                `;
-              })
-              .join('')}
+          <div class="stack-sm">
+            <span class="label">Fontes de renda (fontes_renda)</span>
+            <div class="source-chip-list">
+              ${sources
+                .map((src) => {
+                  const isDefault = DEFAULT_INCOME_SOURCES.includes(src);
+                  return `
+                    <span class="source-chip">
+                      <span>${escapeHtml(src)}</span>
+                      ${
+                        !isDefault
+                          ? `<button type="button" data-action="remove-finance-source" data-value="${escapeHtml(src)}" aria-label="Remover fonte ${escapeHtml(src)}">${icon('x', 12)}</button>`
+                          : ''
+                      }
+                    </span>
+                  `;
+                })
+                .join('')}
+            </div>
+            <form id="form-finance-source" class="row-wrap" style="gap:8px;">
+              <input class="input" name="sourceName" required placeholder="Nova fonte (ex.: Bazar, Livraria)" style="max-width:280px;" />
+              <button type="submit" class="btn btn-outline btn-sm">
+                ${icon('plus', 14)}
+                <span>Adicionar fonte</span>
+              </button>
+            </form>
           </div>
-          <form id="form-finance-source" class="row-wrap" style="gap:8px;">
-            <input class="input" name="sourceName" required placeholder="Nova fonte (ex.: Bazar, Livraria)" style="max-width:280px;" />
-            <button type="submit" class="btn btn-outline btn-sm">
-              ${icon('plus', 14)}
-              <span>Adicionar fonte</span>
-            </button>
-          </form>
+
+          <div class="stack-sm" style="padding-top:10px; border-top:1px solid var(--border-hairline);">
+            <span class="label">Categorias de gasto (categorias_gasto)</span>
+            <div class="source-chip-list">
+              ${expenseCats
+                .map((cat) => {
+                  const isDefault = DEFAULT_EXPENSE_CATEGORIES.includes(cat);
+                  return `
+                    <span class="source-chip">
+                      <span>${escapeHtml(cat)}</span>
+                      ${
+                        !isDefault
+                          ? `<button type="button" data-action="remove-expense-category" data-value="${escapeHtml(cat)}" aria-label="Remover categoria ${escapeHtml(cat)}">${icon('x', 12)}</button>`
+                          : ''
+                      }
+                    </span>
+                  `;
+                })
+                .join('')}
+            </div>
+            <form id="form-expense-category" class="row-wrap" style="gap:8px;">
+              <input class="input" name="categoryName" required placeholder="Nova categoria de gasto" style="max-width:280px;" />
+              <button type="submit" class="btn btn-outline btn-sm">
+                ${icon('plus', 14)}
+                <span>Adicionar categoria</span>
+              </button>
+            </form>
+          </div>
         </div>
       </details>
 
@@ -1046,7 +1171,7 @@ function renderFinanceView(canEdit = false) {
             <div class="field field-full">
               <label class="label" for="fin-receipt">Nota fiscal / comprovante (opcional)</label>
               <input class="input" id="fin-receipt" name="receipt" type="file" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
-              <span class="field-hint">Aceita JPG, JPEG, PNG ou PDF (até 2,5 MB). Imagens são convertidas automaticamente para PDF.</span>
+              <span class="field-hint">Aceita JPG, JPEG, PNG ou PDF. Imagens são convertidas para PDF e enviadas ao bucket privado notas-fiscais-pdf.</span>
             </div>
             <div class="field-full">
               <button type="submit" class="btn btn-primary">
@@ -1169,7 +1294,8 @@ function renderFinanceView(canEdit = false) {
 /* -------------------------------------------------------------------------- */
 
 function renderInspireSchoolView() {
-  const unlocked = getRoleLevel(ui.role) >= getRoleLevel('membro');
+  const unlocked = getRoleLevel(ui.role) >= getRoleLevel('lider');
+  const canEditLessons = isDeveloper();
   const badgeText = appState.inspireSchool?.badge || 'Novidade / Em construção';
   const rawYt = appState.inspireSchool?.youtubeUrl || '';
   const embedUrl = toYouTubeEmbedUrl(rawYt);
@@ -1188,12 +1314,16 @@ function renderInspireSchoolView() {
         ? `
       <section class="card locked-panel">
         <div class="locked-icon-circle">${icon('lock', 24)}</div>
-        <h2 class="card-title">Acesso restrito a membros</h2>
+        <h2 class="card-title">Acesso restrito</h2>
         <p style="margin:0; max-width:440px; font-size:14px; color:var(--text-secondary);">
-          O conteúdo da Inspire School está disponível a partir do nível <strong>Membro</strong> e níveis superiores na cascata de acesso.
+          A Inspire School é liberada a partir do nível <strong>Líder</strong> via cascata de acesso. Entre com sua conta autorizada para acessar as aulas.
         </p>
         <div class="row-wrap" style="justify-content:center; padding-top:4px;">
-          <button type="button" class="btn btn-primary" data-action="go-tab" data-tab="membresia">
+          <button type="button" class="btn btn-primary" data-action="open-auth-modal">
+            ${icon('lock', 15)}
+            <span>Entrar com e-mail</span>
+          </button>
+          <button type="button" class="btn btn-outline" data-action="go-tab" data-tab="membresia">
             ${icon('userPlus', 15)}
             <span>Solicitar membresia</span>
           </button>
@@ -1209,34 +1339,93 @@ function renderInspireSchoolView() {
               : `<div class="stack-sm" style="align-items:center; text-align:center; padding:24px; color:var(--text-muted);">
                   ${icon('play', 32)}
                   <strong style="color:var(--text-primary); font-size:15px;">Slot preparado para embed do YouTube</strong>
-                  <span style="font-size:13px; max-width:420px;">Adicione o link do vídeo ou transmissão nas Configurações (Admin) quando a primeira aula for publicada.</span>
+                  <span style="font-size:13px; max-width:420px;">Configure o link do YouTube nas Configurações (Desenvolvedor) quando a aula for publicada.</span>
                 </div>`
           }
         </div>
       </section>
 
+      ${
+        canEditLessons
+          ? `
+        <details class="collapsible">
+          <summary>
+            <div class="summary-left">
+              <span class="summary-title">${icon('plus', 16)} Nova aula (inspire_school_aulas)</span>
+            </div>
+            <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+          </summary>
+          <div class="collapsible-body">
+            <form id="form-inspire-aula" class="form-grid form-grid-2" style="padding-top:14px;">
+              <div class="field">
+                <label class="label" for="aula-title">Título</label>
+                <input class="input" id="aula-title" name="title" required placeholder="Ex.: Aula 01 — Fundamentos" />
+              </div>
+              <div class="field">
+                <label class="label" for="aula-yt">Link YouTube (opcional)</label>
+                <input class="input mono" id="aula-yt" name="youtubeUrl" type="url" placeholder="https://www.youtube.com/watch?v=..." />
+              </div>
+              <div class="field field-full">
+                <label class="label" for="aula-summary">Resumo</label>
+                <textarea class="textarea" id="aula-summary" name="summary" placeholder="Breve descrição do conteúdo da aula"></textarea>
+              </div>
+              <div class="field field-full">
+                <label class="label" for="aula-cover">Capa da aula (bucket público midias-ibve)</label>
+                <input class="input" id="aula-cover" name="coverFile" type="file" accept="image/*" />
+              </div>
+              <div class="field-full">
+                <button type="submit" class="btn btn-primary btn-sm">
+                  ${icon('plus', 14)}
+                  <span>Salvar aula</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </details>
+      `
+          : ''
+      }
+
       <details class="collapsible" open>
         <summary>
           <div class="summary-left">
-            <span class="summary-title">${icon('bookOpen', 16)} Trilhas previstas</span>
-            <span class="summary-sub">${tracks.length} trilha(s) em preparação</span>
+            <span class="summary-title">${icon('bookOpen', 16)} Aulas e trilhas</span>
+            <span class="summary-sub">${tracks.length} registro(s)</span>
           </div>
           <span class="summary-chevron">${icon('chevronDown', 18)}</span>
         </summary>
         <div class="collapsible-body">
           <div class="item-list">
             ${tracks
-              .map(
-                (t) => `
+              .map((t) => {
+                const ytEmbed = toYouTubeEmbedUrl(t.youtubeUrl || '');
+                return `
               <div class="item-row">
-                <div class="row-wrap" style="gap:8px; align-items:center;">
-                  <strong style="font-size:14px; font-weight:600;">${escapeHtml(t.title)}</strong>
-                  <span class="inspire-tag">Inspire</span>
+                <div class="row-between">
+                  <div class="row-wrap" style="gap:8px; align-items:center;">
+                    <strong style="font-size:14px; font-weight:600;">${escapeHtml(t.title)}</strong>
+                    <span class="inspire-tag">Inspire</span>
+                  </div>
+                  ${
+                    canEditLessons
+                      ? `<button type="button" class="btn btn-ghost btn-sm" data-action="delete-inspire-aula" data-id="${escapeHtml(t.id)}" aria-label="Remover aula">
+                          ${icon('trash', 14)}
+                        </button>`
+                      : ''
+                  }
                 </div>
+                ${t.coverUrl ? `<div class="media-frame" style="aspect-ratio:16/9; max-width:340px;">${renderMediaImg(t.coverUrl, t.title)}</div>` : ''}
                 <p style="margin:0; font-size:13px; color:var(--text-secondary);">${escapeHtml(t.summary)}</p>
+                ${
+                  ytEmbed
+                    ? `<div class="video-embed-slot" style="margin-top:8px;">
+                        <iframe src="${escapeHtml(ytEmbed)}" title="${escapeHtml(t.title)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>
+                      </div>`
+                    : ''
+                }
               </div>
-            `
-              )
+            `;
+              })
               .join('')}
           </div>
         </div>
@@ -1860,18 +2049,18 @@ function renderAdminConfig() {
       </div>
     </details>
 
-    <!-- Permissões por e-mail (efeito cascata) -->
+    <!-- Permissões por e-mail (perfis_acesso) -->
     <details class="collapsible" open>
       <summary>
         <div class="summary-left">
-          <span class="summary-title">${icon('mail', 16)} Permissões por e-mail (cascata)</span>
+          <span class="summary-title">${icon('mail', 16)} Perfis de acesso (perfis_acesso)</span>
           <span class="summary-sub">${(appState.emailPermissions || []).length} e-mail(s) configurado(s)</span>
         </div>
         <span class="summary-chevron">${icon('chevronDown', 18)}</span>
       </summary>
       <div class="collapsible-body stack-md" style="padding-top:14px;">
         <p class="field-hint" style="margin:0;">
-          O e-mail define o papel máximo; no topo, o seletor exibirá apenas esse nível e os inferiores. Para <strong>Supervisor</strong>, vincular o setor é obrigatório e restringe toda a cascata.
+          Cascata: <strong>visitante → lider → supervisor → financeiro → pastor → desenvolvedor</strong>. Para <strong>Supervisor</strong>, vincular o setor é obrigatório e restringe toda a cascata.
         </p>
         <form id="form-permission" class="form-grid form-grid-3">
           <div class="field">
@@ -1879,22 +2068,28 @@ function renderAdminConfig() {
             <input class="input" id="perm-email" name="email" type="email" required placeholder="nome@ibve.org.br" />
           </div>
           <div class="field">
-            <label class="label" for="perm-role">Papel base</label>
+            <label class="label" for="perm-role">role_base</label>
             <select class="select" id="perm-role" name="baseRole">
               ${ROLES.map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`).join('')}
             </select>
           </div>
           <div class="field" id="perm-sector-wrap" style="display:none;">
-            <label class="label" for="perm-sector">Setor do Supervisor</label>
+            <label class="label" for="perm-sector">setor_designado</label>
             <select class="select" id="perm-sector" name="sector" disabled>
               <option value="">Selecione o setor</option>
               ${SECTORS.map((sec) => `<option value="${escapeHtml(sec)}">Setor ${escapeHtml(sec)}</option>`).join('')}
             </select>
           </div>
+          <div class="field field-full">
+            <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:500;">
+              <input type="checkbox" name="ativo" checked style="width:16px; height:16px; accent-color:var(--accent-green);" />
+              <span>Perfil ativo</span>
+            </label>
+          </div>
           <div class="field-full">
             <button type="submit" class="btn btn-primary btn-sm">
               ${icon('check', 14)}
-              <span>Salvar permissão</span>
+              <span>Salvar perfil</span>
             </button>
           </div>
         </form>
@@ -1904,8 +2099,9 @@ function renderAdminConfig() {
             <thead>
               <tr>
                 <th>E-mail</th>
-                <th>Papel base</th>
-                <th>Setor</th>
+                <th>role_base</th>
+                <th>setor_designado</th>
+                <th>Status</th>
                 <th class="num">Ações</th>
               </tr>
             </thead>
@@ -1917,17 +2113,26 @@ function renderAdminConfig() {
                     perm.baseRole === 'supervisor' && perm.sector
                       ? sectorBadge(perm.sector)
                       : '<span style="color:var(--text-muted); font-size:12px;">—</span>';
+                  const activeCell =
+                    perm.ativo === false
+                      ? '<span class="status-text status-recusada">Inativo</span>'
+                      : '<span class="status-text status-aprovada">Ativo</span>';
                   return `
                     <tr>
                       <td class="mono" style="font-size:12px;">${escapeHtml(perm.email)}</td>
                       <td>${escapeHtml(roleObj ? roleObj.label : perm.baseRole)}</td>
                       <td>${sectorCell}</td>
+                      <td>${activeCell}</td>
                       <td class="num">
                         <div class="row-wrap" style="justify-content:flex-end; gap:6px;">
-                          <button type="button" class="btn btn-outline btn-sm" data-action="test-email" data-email="${escapeHtml(perm.email)}">
-                            Testar
-                          </button>
-                          <button type="button" class="btn btn-ghost btn-sm" data-action="delete-permission" data-id="${escapeHtml(perm.id)}" aria-label="Remover permissão">
+                          ${
+                            !ui.authUser
+                              ? `<button type="button" class="btn btn-outline btn-sm" data-action="test-email" data-email="${escapeHtml(perm.email)}">
+                                  Testar
+                                </button>`
+                              : ''
+                          }
+                          <button type="button" class="btn btn-ghost btn-sm" data-action="delete-permission" data-id="${escapeHtml(perm.id)}" data-email="${escapeHtml(perm.email)}" aria-label="Remover permissão">
                             ${icon('trash', 14)}
                           </button>
                         </div>
@@ -1942,17 +2147,28 @@ function renderAdminConfig() {
       </div>
     </details>
 
-    <!-- Banner de vídeo e Inspire School (mídia futura) -->
+    <!-- Banner de vídeo e Inspire School (midias-ibve + config_sistema) -->
     <details class="collapsible">
       <summary>
         <div class="summary-left">
-          <span class="summary-title">${icon('play', 16)} Banner em vídeo e Inspire School</span>
-          <span class="summary-sub">Slots substituíveis para vídeo de culto e embed do YouTube</span>
+          <span class="summary-title">${icon('play', 16)} Banner em vídeo e Inspire School (midias-ibve)</span>
+          <span class="summary-sub">Upload público (somente Desenvolvedor) e URLs de config_sistema</span>
         </div>
         <span class="summary-chevron">${icon('chevronDown', 18)}</span>
       </summary>
-      <div class="collapsible-body">
-        <form id="form-media-slots" class="form-grid" style="padding-top:14px;">
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="row-wrap" style="gap:10px; align-items:center;">
+          <input type="file" id="banner-file-input" class="file-input-hidden" accept="video/mp4,video/webm,image/*" />
+          <label for="banner-file-input" class="btn btn-outline btn-sm" style="cursor:pointer;">
+            ${icon('upload', 14)}
+            <span>Enviar banner para midias-ibve</span>
+          </label>
+          <button type="button" class="btn btn-outline btn-sm" data-action="sync-supabase">
+            ${icon('refresh', 14)}
+            <span>Sincronizar Supabase</span>
+          </button>
+        </div>
+        <form id="form-media-slots" class="form-grid">
           <div class="field">
             <label class="label" for="media-banner-url">URL de vídeo MP4/WebM para o banner (opcional)</label>
             <input class="input mono" id="media-banner-url" name="bannerVideoUrl" type="url" value="${escapeHtml(appState.church.bannerVideoUrl || '')}" placeholder="https://.../culto-festivo.mp4" />
@@ -1966,7 +2182,7 @@ function renderAdminConfig() {
           <div>
             <button type="submit" class="btn btn-primary btn-sm">
               ${icon('check', 14)}
-              <span>Salvar links de mídia</span>
+              <span>Salvar em config_sistema</span>
             </button>
           </div>
         </form>
@@ -2111,8 +2327,16 @@ function renderAdminConfig() {
 function renderAdmin() {
   if (ui.tab === 'atividades') return renderActivitiesView(true);
   if (ui.tab === 'membresia') return renderMembershipQueue(true);
-  if (ui.tab === 'config') return renderAdminConfig();
+  if (ui.tab === 'config' && isDeveloper()) return renderAdminConfig();
   return renderFinanceView(true);
+}
+
+function renderDesenvolvedor() {
+  if (ui.tab === 'atividades') return renderActivitiesView(true);
+  if (ui.tab === 'membresia') return renderMembershipQueue(true);
+  if (ui.tab === 'financeiro') return renderFinanceView(true);
+  if (ui.tab === 'executivo') return renderPastor();
+  return renderAdminConfig();
 }
 
 function renderPastor() {
@@ -2247,6 +2471,62 @@ function renderModal() {
   if (!modalRoot) return;
   if (!ui.modal) {
     modalRoot.innerHTML = '';
+    return;
+  }
+
+  if (ui.modal.type === 'auth') {
+    const syncStatus = getSyncStatus();
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-auth">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-auth">${ui.authUser ? 'Sessão Supabase' : 'Entrar no IBVE Sistema'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          ${
+            ui.authUser
+              ? `<div class="stack-md">
+                  <div class="item-row" style="padding:12px;">
+                    <strong class="mono" style="font-size:13px;">${escapeHtml(ui.authUser.email)}</strong>
+                    <div class="meta-inline">
+                      <span>role_base: ${escapeHtml(ui.authUser.role_base)}</span>
+                      ${ui.authUser.setor_designado ? `<span>·</span>${sectorBadge(ui.authUser.setor_designado)}` : ''}
+                    </div>
+                  </div>
+                  <p class="field-hint" style="margin:0;">${escapeHtml(syncStatus.description)}</p>
+                  <div class="row-wrap" style="justify-content:flex-end;">
+                    <button type="button" class="btn btn-outline btn-sm" data-action="sync-supabase">
+                      ${icon('refresh', 14)}
+                      <span>Sincronizar</span>
+                    </button>
+                    <button type="button" class="btn btn-danger btn-sm" data-action="sign-out-supabase">
+                      <span>Sair</span>
+                    </button>
+                  </div>
+                </div>`
+              : `<form id="form-supabase-auth" class="stack-md">
+                  <p class="field-hint" style="margin:0;">
+                    Autenticação via Supabase Auth vinculada à tabela <strong>perfis_acesso</strong>.
+                  </p>
+                  <div class="field">
+                    <label class="label" for="auth-email">E-mail</label>
+                    <input class="input" id="auth-email" name="email" type="email" required autocomplete="email" placeholder="voce@ibve.org.br" />
+                  </div>
+                  <div class="field">
+                    <label class="label" for="auth-password">Senha</label>
+                    <input class="input" id="auth-password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" />
+                  </div>
+                  <div class="row-wrap" style="justify-content:flex-end;">
+                    <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+                    <button type="submit" class="btn btn-primary" ${ui.authLoading ? 'disabled' : ''}>
+                      ${ui.authLoading ? 'Entrando...' : 'Entrar'}
+                    </button>
+                  </div>
+                </form>`
+          }
+        </div>
+      </div>
+    `;
     return;
   }
 
@@ -2433,7 +2713,7 @@ function initCropperCanvas() {
 /* -------------------------------------------------------------------------- */
 
 function getRoleNavCount(tabId) {
-  if (tabId === 'membresia' && (ui.role === 'admin' || ui.role === 'pastor')) {
+  if (tabId === 'membresia' && ['financeiro', 'pastor', 'desenvolvedor'].includes(ui.role)) {
     const p = appState.membershipRequests.filter((r) => r.status === 'pendente').length;
     return p > 0 ? String(p) : '';
   }
@@ -2453,11 +2733,13 @@ function getRoleNavCount(tabId) {
 
 function renderMainContent() {
   if (ui.tab === 'inspire-school') return renderInspireSchoolView();
-  if (ui.role === 'visitante' || ui.role === 'membro') return renderVisitante();
+  if (ui.role === 'visitante') return renderVisitante();
   if (ui.role === 'lider') return renderLider();
   if (ui.role === 'supervisor') return renderSupervisor();
-  if (ui.role === 'admin' && getRoleLevel(getActiveScope().baseRole) >= getRoleLevel('admin')) return renderAdmin();
-  if (ui.role === 'pastor' && getRoleLevel(getActiveScope().baseRole) >= getRoleLevel('pastor')) return renderPastor();
+  const baseLevel = getRoleLevel(getActiveScope().baseRole);
+  if (ui.role === 'financeiro' && baseLevel >= getRoleLevel('financeiro')) return renderAdmin();
+  if (ui.role === 'pastor' && baseLevel >= getRoleLevel('pastor')) return renderPastor();
+  if (ui.role === 'desenvolvedor' && baseLevel >= getRoleLevel('desenvolvedor')) return renderDesenvolvedor();
   return renderVisitante();
 }
 
@@ -2489,6 +2771,7 @@ function renderApp() {
   syncBodyDensity(ui.role);
   const openPendingCount = appState.pendingSurvey.filter((p) => !p.resolved).length;
   const permissions = appState.emailPermissions || [];
+  const syncStatus = getSyncStatus();
 
   root.innerHTML = `
     <div class="app-shell">
@@ -2499,7 +2782,7 @@ function renderApp() {
             <span class="brand-wordmark">IBVE Sistema</span>
           </button>
 
-          <div class="role-switcher">
+          <div class="role-switcher" style="gap:8px;">
             <div class="role-select-wrap">
               <select class="role-select" id="role-select" aria-label="Selecionar visualização permitida">
                 ${allowedRoles
@@ -2511,6 +2794,10 @@ function renderApp() {
               </select>
               <span class="role-select-chevron">${icon('chevronDown', 15)}</span>
             </div>
+            <button type="button" class="btn btn-outline btn-sm" style="min-height:34px; padding:0 10px;" data-action="open-auth-modal" aria-label="${ui.authUser ? 'Conta Supabase conectada' : 'Entrar com Supabase Auth'}">
+              ${icon(ui.authUser ? 'check' : 'lock', 14)}
+              <span>${ui.authUser ? 'Conta' : 'Entrar'}</span>
+            </button>
           </div>
         </div>
       </header>
@@ -2531,22 +2818,29 @@ function renderApp() {
               `;
             })
             .join('')}
-          <div class="sidebar-divider"></div>
-          <div class="stack-sm" style="padding:0 6px;">
-            <label class="field-hint" for="session-email-select">Simular sessão por e-mail</label>
-            <select class="select" id="session-email-select" style="min-height:34px; font-size:12px; padding:4px 8px;">
-              <option value="" ${!ui.sessionEmail ? 'selected' : ''}>Acesso completo (todos)</option>
-              ${permissions
-                .map((p) => {
-                  const label =
-                    p.baseRole === 'supervisor' && p.sector
-                      ? `${p.email} (${p.sector})`
-                      : p.email;
-                  return `<option value="${escapeHtml(p.email)}" ${ui.sessionEmail === p.email ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-                })
-                .join('')}
-            </select>
-          </div>
+          ${
+            !ui.authUser
+              ? `<div class="sidebar-divider"></div>
+                 <div class="stack-sm" style="padding:0 6px;">
+                   <label class="field-hint" for="session-email-select">Simular sessão (cache local)</label>
+                   <select class="select" id="session-email-select" style="min-height:34px; font-size:12px; padding:4px 8px;">
+                     <option value="" ${!ui.sessionEmail ? 'selected' : ''}>Acesso completo (todos)</option>
+                     ${permissions
+                       .map((p) => {
+                         const label =
+                           p.baseRole === 'supervisor' && p.sector
+                             ? `${p.email} (${p.sector})`
+                             : p.email;
+                         return `<option value="${escapeHtml(p.email)}" ${ui.sessionEmail === p.email ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+                       })
+                       .join('')}
+                   </select>
+                 </div>`
+              : `<div class="sidebar-divider"></div>
+                 <div class="sidebar-meta" style="padding-top:0;">
+                   <strong style="color:var(--text-primary);">${escapeHtml(ui.authUser.email)}</strong>
+                 </div>`
+          }
           <div class="sidebar-meta">
             ${escapeHtml(appState.church.name)}${lockedSector ? `<br />Escopo: Setor ${escapeHtml(lockedSector)}` : ''}${openPendingCount > 0 ? `<br />${openPendingCount} pendência(s) de levantamento` : ''}
           </div>
@@ -2563,13 +2857,13 @@ function renderApp() {
             <span>IBVE Sistema · ${escapeHtml(appState.church.name)}</span>
             <div class="row-wrap" style="gap:10px; align-items:center;">
               ${
-                ui.sessionEmail
+                !ui.authUser && ui.sessionEmail
                   ? `<button type="button" class="btn btn-outline btn-sm" style="min-height:28px; padding:2px 10px; font-size:12px;" data-action="clear-session-email">
                       Sair do teste (${escapeHtml(ui.sessionEmail)})
                     </button>`
                   : ''
               }
-              <span>Armazenamento local (localStorage) · Pronto para Supabase e Vercel</span>
+              <span>${escapeHtml(syncStatus.label)}</span>
             </div>
           </div>
           <div class="footer-pending">
@@ -2601,17 +2895,40 @@ function renderApp() {
 /* Eventos delegados                                                          */
 /* -------------------------------------------------------------------------- */
 
-function handleClick(event) {
+async function handleClick(event) {
   const target = event.target.closest('[data-action]');
   if (!target) return;
 
   const action = target.dataset.action;
 
+  if (action === 'open-auth-modal') {
+    ui.modal = { type: 'auth' };
+    renderModal();
+    return;
+  }
+
+  if (action === 'sign-out-supabase') {
+    await signOutSupabase();
+    ui.authUser = null;
+    ui.sessionEmail = '';
+    ui.role = 'visitante';
+    ui.tab = 'inicio';
+    closeModal();
+    showToast('Sessão encerrada.');
+    renderApp();
+    return;
+  }
+
+  if (action === 'sync-supabase') {
+    await syncFromSupabase(false);
+    return;
+  }
+
   if (action === 'brand-click') {
-    if (ui.role === 'admin') {
+    if (ui.role === 'desenvolvedor') {
       ui.tab = 'config';
     } else {
-      ui.tab = TABS_BY_ROLE[ui.role][0].id;
+      ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
     }
     renderApp();
     return;
@@ -2700,7 +3017,22 @@ function handleClick(event) {
         ...appState,
         financeSources: (appState.financeSources || []).filter((s) => s !== value),
       });
+      if (ui.authUser) notifyRemoteResult(await deleteFonteRenda(value));
       showToast(`Fonte "${value}" removida.`);
+      renderApp();
+    }
+    return;
+  }
+
+  if (action === 'remove-expense-category') {
+    const value = target.dataset.value;
+    if (value && !DEFAULT_EXPENSE_CATEGORIES.includes(value)) {
+      persist({
+        ...appState,
+        expenseCategories: (appState.expenseCategories || []).filter((c) => c !== value),
+      });
+      if (ui.authUser) notifyRemoteResult(await deleteCategoriaGasto(value));
+      showToast(`Categoria "${value}" removida.`);
       renderApp();
     }
     return;
@@ -2708,8 +3040,18 @@ function handleClick(event) {
 
   if (action === 'download-receipt') {
     const tx = appState.financeTransactions.find((t) => t.id === target.dataset.id);
-    if (tx?.receipt?.dataUrl) {
+    if (!tx?.receipt) return;
+    if (tx.receipt.storagePath && ui.authUser) {
+      const signed = await getNotaFiscalSignedUrl(tx.receipt.storagePath, 300);
+      if (signed.ok && signed.signedUrl) {
+        downloadReceiptPdf(signed.signedUrl, tx.receipt.fileName || `${tx.id}.pdf`);
+        return;
+      }
+    }
+    if (tx.receipt.dataUrl) {
       downloadReceiptPdf(tx.receipt.dataUrl, tx.receipt.fileName || 'nota-fiscal.pdf');
+    } else {
+      showToast('Faça login para acessar o PDF no bucket privado notas-fiscais-pdf.', 'error');
     }
     return;
   }
@@ -2729,6 +3071,7 @@ function handleClick(event) {
       flexibleExpenses: 0,
     };
     persist({ ...appState, financeScenarios: [...(appState.financeScenarios || []), created] });
+    if (ui.authUser) notifyRemoteResult(await upsertSimulacaoFinanceira(created));
     ui.selectedScenarioId = created.id;
     showToast('Novo cenário de simulação criado.', 'success');
     renderApp();
@@ -2740,6 +3083,7 @@ function handleClick(event) {
     const remaining = (appState.financeScenarios || []).filter((s) => s.id !== id);
     if (remaining.length > 0) {
       persist({ ...appState, financeScenarios: remaining });
+      if (ui.authUser) notifyRemoteResult(await deleteSimulacaoFinanceira(id));
       ui.selectedScenarioId = remaining[0].id;
       showToast('Cenário removido.');
       renderApp();
@@ -2748,17 +3092,37 @@ function handleClick(event) {
   }
 
   if (action === 'delete-permission') {
+    if (!isDeveloper()) return;
     const id = target.dataset.id;
+    const email = target.dataset.email || id;
     persist({
       ...appState,
       emailPermissions: (appState.emailPermissions || []).filter((p) => p.id !== id),
     });
-    showToast('Permissão removida.');
+    if (ui.authUser) notifyRemoteResult(await deletePerfilAcesso(email));
+    showToast('Perfil removido.');
+    renderApp();
+    return;
+  }
+
+  if (action === 'delete-inspire-aula') {
+    if (!isDeveloper()) return;
+    const id = target.dataset.id;
+    persist({
+      ...appState,
+      inspireSchool: {
+        ...(appState.inspireSchool || {}),
+        tracks: (appState.inspireSchool?.tracks || []).filter((t) => t.id !== id),
+      },
+    });
+    if (ui.authUser) notifyRemoteResult(await deleteInspireAula(id));
+    showToast('Aula removida.');
     renderApp();
     return;
   }
 
   if (action === 'test-email') {
+    if (ui.authUser) return;
     const email = target.dataset.email || '';
     ui.sessionEmail = email;
     const scope = resolveScopeForEmail(appState.emailPermissions, email);
@@ -2786,10 +3150,16 @@ function handleClick(event) {
 
   if (action === 'toggle-activity-status') {
     const id = target.dataset.id;
-    const activities = appState.activities.map((a) =>
-      a.id === id ? { ...a, status: a.status === 'futura' ? 'realizada' : 'futura' } : a
-    );
+    let updatedAct = null;
+    const activities = appState.activities.map((a) => {
+      if (a.id === id) {
+        updatedAct = { ...a, status: a.status === 'futura' ? 'realizada' : 'futura' };
+        return updatedAct;
+      }
+      return a;
+    });
     persist({ ...appState, activities });
+    if (ui.authUser && updatedAct) notifyRemoteResult(await upsertAtividade(updatedAct));
     showToast('Status da atividade atualizado.', 'success');
     renderApp();
     return;
@@ -2817,28 +3187,35 @@ function handleClick(event) {
         ...appState,
         financeTransactions: appState.financeTransactions.filter((t) => t.id !== pending.id),
       });
+      if (ui.authUser) notifyRemoteResult(await deleteLancamentoFinanceiro(pending.id));
       showToast('Lançamento financeiro removido.', 'success');
     } else if (pending.type === 'act') {
       persist({
         ...appState,
         activities: appState.activities.filter((a) => a.id !== pending.id),
       });
+      if (ui.authUser) notifyRemoteResult(await deleteAtividade(pending.id));
       showToast('Atividade removida.', 'success');
     } else if (pending.type === 'cell') {
       persist({
         ...appState,
         cells: appState.cells.filter((c) => c.id !== pending.id),
       });
+      if (ui.authUser) notifyRemoteResult(await deleteCelula(pending.id));
       showToast('Célula removida.', 'success');
     } else if (pending.type === 'mtg') {
       const allowedCell = getScopedCells().some((c) => c.id === ui.leaderCellId);
       if (!allowedCell) return;
-      const cells = appState.cells.map((c) =>
-        c.id === ui.leaderCellId
-          ? { ...c, meetings: (c.meetings || []).filter((m) => m.id !== pending.id) }
-          : c
-      );
+      let updatedCell = null;
+      const cells = appState.cells.map((c) => {
+        if (c.id === ui.leaderCellId) {
+          updatedCell = { ...c, meetings: (c.meetings || []).filter((m) => m.id !== pending.id) };
+          return updatedCell;
+        }
+        return c;
+      });
       persist({ ...appState, cells });
+      if (ui.authUser && updatedCell) notifyRemoteResult(await upsertCelula(updatedCell));
       showToast('Encontro removido do histórico.', 'success');
     } else if (pending.type === 'reset') {
       appState = resetToSeed();
@@ -2880,27 +3257,45 @@ function handleClick(event) {
   }
 
   if (action === 'remove-logo') {
-    persist({
-      ...appState,
-      church: { ...appState.church, logoDataUrl: null, logoFileName: null },
-    });
+    if (!isDeveloper()) return;
+    const nextChurch = { ...appState.church, logoDataUrl: null, logoFileName: null };
+    persist({ ...appState, church: nextChurch });
+    if (ui.authUser) notifyRemoteResult(await saveConfigSistema(nextChurch, appState.inspireSchool?.youtubeUrl || ''));
     showToast('Logo oficial removida. Emblema provisório restaurado.');
     renderApp();
     return;
   }
 
   if (action === 'save-cropped-logo') {
+    if (!isDeveloper()) return;
     const canvas = document.getElementById('cropper-canvas');
     if (canvas && ui.cropper) {
-      const dataUrl = canvas.toDataURL('image/png');
-      persist({
-        ...appState,
-        church: {
-          ...appState.church,
-          logoDataUrl: dataUrl,
-          logoFileName: ui.cropper.fileName || 'logo-ibve.png',
-        },
-      });
+      let logoUrl = canvas.toDataURL('image/png');
+      if (ui.authUser) {
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (blob) {
+          const uploadRes = await uploadMidiaIbve(
+            blob,
+            'logos',
+            `logo-ibve-${Date.now()}.png`,
+            getActiveScope().baseRole
+          );
+          if (uploadRes.ok && uploadRes.publicUrl) {
+            logoUrl = uploadRes.publicUrl;
+          } else {
+            notifyRemoteResult(uploadRes);
+          }
+        }
+      }
+      const nextChurch = {
+        ...appState.church,
+        logoDataUrl: logoUrl,
+        logoFileName: ui.cropper.fileName || 'logo-ibve.png',
+      };
+      persist({ ...appState, church: nextChurch });
+      if (ui.authUser) {
+        notifyRemoteResult(await saveConfigSistema(nextChurch, appState.inspireSchool?.youtubeUrl || ''));
+      }
       closeModal();
       showToast('Logo oficial atualizada com sucesso.', 'success');
       renderApp();
@@ -2928,8 +3323,8 @@ async function handleChange(event) {
   const el = event.target;
 
   if (el.id === 'role-select') {
-    const baseRole = resolveBaseRoleForEmail(appState.emailPermissions, ui.sessionEmail);
-    const allowed = getAllowedRolesForBase(baseRole);
+    const scope = getActiveScope();
+    const allowed = getAllowedRolesForBase(scope.baseRole);
     if (!allowed.some((r) => r.id === el.value)) return;
     ui.role = el.value;
     syncBodyDensity(ui.role);
@@ -2940,6 +3335,7 @@ async function handleChange(event) {
   }
 
   if (el.id === 'session-email-select') {
+    if (ui.authUser) return;
     ui.sessionEmail = el.value;
     const scope = resolveScopeForEmail(appState.emailPermissions, ui.sessionEmail);
     if (getRoleLevel(ui.role) > getRoleLevel(scope.baseRole)) {
@@ -2984,7 +3380,7 @@ async function handleChange(event) {
     if (catSelect instanceof HTMLSelectElement) {
       const list =
         el.value === 'saida'
-          ? DEFAULT_EXPENSE_CATEGORIES
+          ? appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES
           : appState.financeSources || DEFAULT_INCOME_SOURCES;
       catSelect.innerHTML = list
         .map((item) => `<option value="${escapeHtml(item)}">${escapeHtml(item)}</option>`)
@@ -2996,11 +3392,41 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'banner-file-input' && el.files && el.files[0]) {
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor pode alterar mídias em midias-ibve.', 'error');
+      el.value = '';
+      return;
+    }
+    const file = el.files[0];
+    if (ui.authUser) {
+      const uploadRes = await uploadMidiaIbve(
+        file,
+        'banners',
+        `banner-${Date.now()}-${file.name}`,
+        getActiveScope().baseRole
+      );
+      if (uploadRes.ok && uploadRes.publicUrl) {
+        const nextChurch = { ...appState.church, bannerVideoUrl: uploadRes.publicUrl };
+        persist({ ...appState, church: nextChurch });
+        notifyRemoteResult(await saveConfigSistema(nextChurch, appState.inspireSchool?.youtubeUrl || ''));
+        showToast('Banner enviado ao bucket público midias-ibve.', 'success');
+        renderApp();
+      } else {
+        notifyRemoteResult(uploadRes);
+      }
+    } else {
+      showToast('Entre com uma conta Desenvolvedor para enviar mídias para midias-ibve.', 'error');
+    }
+    el.value = '';
+    return;
+  }
+
   if (el.dataset.action === 'attach-receipt' && el.files && el.files[0]) {
     const txId = el.dataset.id;
     const tx = appState.financeTransactions.find((t) => t.id === txId);
     if (!tx) return;
-    const result = await normalizeReceiptToPdf(el.files[0], {
+    const result = await normalizeReceiptToPdfBlob(el.files[0], {
       description: tx.description,
       date: tx.date,
       amount: tx.amount,
@@ -3010,12 +3436,35 @@ async function handleChange(event) {
       el.value = '';
       return;
     }
-    const financeTransactions = appState.financeTransactions.map((t) =>
-      t.id === txId ? { ...t, receipt: result.receipt } : t
-    );
+    let receipt = result.receipt;
+    if (ui.authUser && result.blob) {
+      const year = String(tx.date || todayIso()).slice(0, 4);
+      const uploadRes = await uploadNotaFiscalPdf(result.blob, year, tx.id);
+      if (uploadRes.ok) {
+        receipt = {
+          ...receipt,
+          storagePath: uploadRes.storagePath,
+          bucket: uploadRes.bucket,
+          dataUrl: null,
+        };
+      } else {
+        notifyRemoteResult(uploadRes);
+      }
+    }
+    let updatedTx = null;
+    const financeTransactions = appState.financeTransactions.map((t) => {
+      if (t.id === txId) {
+        updatedTx = { ...t, receipt };
+        return updatedTx;
+      }
+      return t;
+    });
     persist({ ...appState, financeTransactions });
+    if (ui.authUser && updatedTx) {
+      notifyRemoteResult(await upsertLancamentoFinanceiro(updatedTx));
+    }
     showToast(
-      result.receipt.convertedToPdf
+      receipt.convertedToPdf
         ? 'Imagem convertida para PDF e vinculada ao lançamento.'
         : 'Nota fiscal em PDF vinculada ao lançamento.',
       'success'
@@ -3104,6 +3553,38 @@ async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
 
+  if (form.id === 'form-supabase-auth') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const email = String(data.get('email') || '').trim().toLowerCase();
+    const password = String(data.get('password') || '');
+    ui.authLoading = true;
+    renderModal();
+    const res = await signInWithSupabase(email, password);
+    ui.authLoading = false;
+    if (!res.ok) {
+      renderModal();
+      showToast(res.error || 'Falha ao autenticar no Supabase.', 'error');
+      return;
+    }
+    applyAuthUser(res.user);
+    closeModal();
+    if (res.warning) {
+      showToast(res.warning, 'error');
+    } else {
+      const roleLabel = ROLES.find((r) => r.id === getActiveScope().baseRole)?.label || res.user.role_base;
+      const sectorSuffix =
+        getActiveScope().baseRole === 'supervisor' && getActiveScope().sector
+          ? ` · Setor ${getActiveScope().sector}`
+          : '';
+      showToast(`Conectado como ${res.user.email} (${roleLabel}${sectorSuffix}).`, 'success');
+    }
+    renderApp();
+    await syncFromSupabase(true);
+    renderApp();
+    return;
+  }
+
   if (form.id === 'form-membership') {
     event.preventDefault();
     const data = new FormData(form);
@@ -3121,6 +3602,8 @@ async function handleSubmit(event) {
       decisionNote: '',
     };
     persist({ ...appState, membershipRequests: [req, ...appState.membershipRequests] });
+    const remoteRes = await insertSolicitacaoMembro(req);
+    if (ui.authUser) notifyRemoteResult(remoteRes);
     form.reset();
     showToast('Solicitação de membresia enviada com sucesso.', 'success');
     return;
@@ -3142,12 +3625,16 @@ async function handleSubmit(event) {
       present,
       notes: String(data.get('notes') || '').trim(),
     };
-    const cells = appState.cells.map((c) =>
-      c.id === ui.leaderCellId
-        ? { ...c, fixedMembers, meetings: [...(c.meetings || []), meeting] }
-        : c
-    );
+    let updatedCell = null;
+    const cells = appState.cells.map((c) => {
+      if (c.id === ui.leaderCellId) {
+        updatedCell = { ...c, fixedMembers, meetings: [...(c.meetings || []), meeting] };
+        return updatedCell;
+      }
+      return c;
+    });
     persist({ ...appState, cells });
+    if (ui.authUser && updatedCell) notifyRemoteResult(await upsertCelula(updatedCell));
     showToast('Encontro semanal registrado.', 'success');
     renderApp();
     return;
@@ -3164,7 +3651,25 @@ async function handleSubmit(event) {
       return;
     }
     persist({ ...appState, financeSources: [...current, name] });
+    if (ui.authUser) notifyRemoteResult(await insertFonteRenda(name));
     showToast(`Fonte "${name}" adicionada.`, 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-expense-category') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const name = String(data.get('categoryName') || '').trim();
+    if (!name) return;
+    const current = appState.expenseCategories || [...DEFAULT_EXPENSE_CATEGORIES];
+    if (current.some((s) => s.toLowerCase() === name.toLowerCase())) {
+      showToast('Esta categoria já existe.', 'error');
+      return;
+    }
+    persist({ ...appState, expenseCategories: [...current, name] });
+    if (ui.authUser) notifyRemoteResult(await insertCategoriaGasto(name));
+    showToast(`Categoria "${name}" adicionada.`, 'success');
     renderApp();
     return;
   }
@@ -3177,21 +3682,36 @@ async function handleSubmit(event) {
       showToast('Informe um valor maior que zero.', 'error');
       return;
     }
+    const txId = generateId('fin');
     const type = String(data.get('type') || 'entrada');
     const date = String(data.get('date') || todayIso());
     const description = String(data.get('description') || '').trim();
     const receiptInput = document.getElementById('fin-receipt');
     let receipt = null;
     if (receiptInput instanceof HTMLInputElement && receiptInput.files && receiptInput.files[0]) {
-      const result = await normalizeReceiptToPdf(receiptInput.files[0], { description, date, amount });
+      const result = await normalizeReceiptToPdfBlob(receiptInput.files[0], { description, date, amount });
       if (!result.ok) {
         showToast(result.error || 'Erro ao converter comprovante para PDF.', 'error');
         return;
       }
       receipt = result.receipt;
+      if (ui.authUser && result.blob) {
+        const year = String(date || todayIso()).slice(0, 4);
+        const uploadRes = await uploadNotaFiscalPdf(result.blob, year, txId);
+        if (uploadRes.ok) {
+          receipt = {
+            ...receipt,
+            storagePath: uploadRes.storagePath,
+            bucket: uploadRes.bucket,
+            dataUrl: null,
+          };
+        } else {
+          notifyRemoteResult(uploadRes);
+        }
+      }
     }
     const tx = {
-      id: generateId('fin'),
+      id: txId,
       type,
       date,
       category: String(data.get('category') || '').trim(),
@@ -3201,6 +3721,7 @@ async function handleSubmit(event) {
       receipt,
     };
     persist({ ...appState, financeTransactions: [tx, ...appState.financeTransactions] });
+    if (ui.authUser) notifyRemoteResult(await upsertLancamentoFinanceiro(tx));
     showToast(
       receipt?.convertedToPdf
         ? 'Lançamento salvo com imagem convertida para PDF.'
@@ -3231,6 +3752,7 @@ async function handleSubmit(event) {
       s.id === ui.selectedScenarioId ? updated : s
     );
     persist({ ...appState, financeScenarios });
+    if (ui.authUser) notifyRemoteResult(await upsertSimulacaoFinanceira(updated));
     showToast('Cenário recalculado (isolado do caixa real).', 'success');
     renderApp();
     return;
@@ -3238,10 +3760,15 @@ async function handleSubmit(event) {
 
   if (form.id === 'form-permission') {
     event.preventDefault();
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor gerencia perfis_acesso.', 'error');
+      return;
+    }
     const data = new FormData(form);
     const email = String(data.get('email') || '').trim().toLowerCase();
-    const baseRole = String(data.get('baseRole') || 'visitante');
+    const baseRole = normalizeRoleId(String(data.get('baseRole') || 'visitante'));
     const rawSector = String(data.get('sector') || '').trim();
+    const ativo = Boolean(data.get('ativo'));
     if (!email) return;
     if (baseRole === 'supervisor' && !SECTORS.includes(rawSector)) {
       showToast('Vincule o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
@@ -3250,15 +3777,20 @@ async function handleSubmit(event) {
     const sector = baseRole === 'supervisor' ? rawSector : null;
     const list = appState.emailPermissions || [];
     const existingIdx = list.findIndex((p) => String(p.email || '').toLowerCase() === email);
+    const perfil =
+      existingIdx >= 0
+        ? { ...list[existingIdx], email, baseRole, sector, ativo }
+        : { id: generateId('perm'), email, baseRole, sector, ativo };
     const nextList =
       existingIdx >= 0
-        ? list.map((p, idx) => (idx === existingIdx ? { ...p, email, baseRole, sector } : p))
-        : [...list, { id: generateId('perm'), email, baseRole, sector }];
+        ? list.map((p, idx) => (idx === existingIdx ? perfil : p))
+        : [...list, perfil];
     persist({ ...appState, emailPermissions: nextList });
+    if (ui.authUser) notifyRemoteResult(await upsertPerfilAcesso(perfil));
     showToast(
       sector
-        ? `Permissão salva para ${email} (Supervisor · Setor ${sector}).`
-        : 'Permissão por e-mail salva.',
+        ? `Perfil salvo para ${email} (Supervisor · Setor ${sector}).`
+        : 'Perfil salvo em perfis_acesso.',
       'success'
     );
     renderApp();
@@ -3267,6 +3799,10 @@ async function handleSubmit(event) {
 
   if (form.id === 'form-media-slots') {
     event.preventDefault();
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor altera config_sistema.', 'error');
+      return;
+    }
     const data = new FormData(form);
     const bannerVideoUrl = String(data.get('bannerVideoUrl') || '').trim();
     const youtubeUrl = String(data.get('youtubeUrl') || '').trim();
@@ -3274,12 +3810,70 @@ async function handleSubmit(event) {
       showToast('Informe um link válido do YouTube (watch, youtu.be ou embed).', 'error');
       return;
     }
+    const nextChurch = { ...appState.church, bannerVideoUrl };
     persist({
       ...appState,
-      church: { ...appState.church, bannerVideoUrl },
+      church: nextChurch,
       inspireSchool: { ...(appState.inspireSchool || {}), youtubeUrl },
     });
-    showToast('Links de mídia atualizados.', 'success');
+    if (ui.authUser) notifyRemoteResult(await saveConfigSistema(nextChurch, youtubeUrl));
+    showToast('Configurações de mídia atualizadas.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-inspire-aula') {
+    event.preventDefault();
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor publica aulas na Inspire School.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const title = String(data.get('title') || '').trim();
+    const youtubeUrl = String(data.get('youtubeUrl') || '').trim();
+    const summary = String(data.get('summary') || '').trim();
+    if (!title) return;
+    if (youtubeUrl && !toYouTubeEmbedUrl(youtubeUrl)) {
+      showToast('Informe um link válido do YouTube para a aula.', 'error');
+      return;
+    }
+    let coverUrl = '';
+    const coverFile = data.get('coverFile');
+    if (coverFile instanceof File && coverFile.size > 0) {
+      if (ui.authUser) {
+        const uploadRes = await uploadMidiaIbve(
+          coverFile,
+          'capas',
+          `capa-${Date.now()}-${coverFile.name}`,
+          getActiveScope().baseRole
+        );
+        if (uploadRes.ok && uploadRes.publicUrl) {
+          coverUrl = uploadRes.publicUrl;
+        } else {
+          notifyRemoteResult(uploadRes);
+        }
+      } else {
+        showToast('Entre autenticado como Desenvolvedor para enviar a capa a midias-ibve.', 'error');
+      }
+    }
+    const currentTracks = appState.inspireSchool?.tracks || [];
+    const newAula = {
+      id: generateId('aula'),
+      title,
+      summary,
+      youtubeUrl,
+      coverUrl,
+      ordem: currentTracks.length + 1,
+    };
+    persist({
+      ...appState,
+      inspireSchool: {
+        ...(appState.inspireSchool || {}),
+        tracks: [...currentTracks, newAula],
+      },
+    });
+    if (ui.authUser) notifyRemoteResult(await upsertInspireAula(newAula));
+    showToast('Aula adicionada à Inspire School.', 'success');
     renderApp();
     return;
   }
@@ -3301,6 +3895,7 @@ async function handleSubmit(event) {
       imageUrl: isInspire ? EDITORIAL_IMAGES.fellowship : EDITORIAL_IMAGES.worshipHall,
     };
     persist({ ...appState, activities: [act, ...appState.activities] });
+    if (ui.authUser) notifyRemoteResult(await upsertAtividade(act));
     showToast('Atividade cadastrada.', 'success');
     renderApp();
     return;
@@ -3308,17 +3903,22 @@ async function handleSubmit(event) {
 
   if (form.id === 'form-pix') {
     event.preventDefault();
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor edita a chave Pix em config_sistema.', 'error');
+      return;
+    }
     const data = new FormData(form);
-    persist({
-      ...appState,
-      church: {
-        ...appState.church,
-        pixKey: String(data.get('pixKey') || '').trim(),
-        pixKeyType: String(data.get('pixKeyType') || 'E-mail'),
-        pixHolder: String(data.get('pixHolder') || '').trim(),
-        pixBank: String(data.get('pixBank') || '').trim(),
-      },
-    });
+    const nextChurch = {
+      ...appState.church,
+      pixKey: String(data.get('pixKey') || '').trim(),
+      pixKeyType: String(data.get('pixKeyType') || 'E-mail'),
+      pixHolder: String(data.get('pixHolder') || '').trim(),
+      pixBank: String(data.get('pixBank') || '').trim(),
+    };
+    persist({ ...appState, church: nextChurch });
+    if (ui.authUser) {
+      notifyRemoteResult(await saveConfigSistema(nextChurch, appState.inspireSchool?.youtubeUrl || ''));
+    }
     showToast('Dados de Pix atualizados.', 'success');
     renderApp();
     return;
@@ -3328,11 +3928,16 @@ async function handleSubmit(event) {
     event.preventDefault();
     const data = new FormData(form);
     const decisionNote = String(data.get('decisionNote') || '').trim();
+    const decisionId = ui.modal.id;
+    const decisionStatus = ui.modal.decision;
     const membershipRequests = appState.membershipRequests.map((r) =>
-      r.id === ui.modal.id ? { ...r, status: ui.modal.decision, decisionNote } : r
+      r.id === decisionId ? { ...r, status: decisionStatus, decisionNote } : r
     );
     persist({ ...appState, membershipRequests });
-    const msg = ui.modal.decision === 'aprovada' ? 'Solicitação aprovada.' : 'Solicitação recusada.';
+    if (ui.authUser) {
+      notifyRemoteResult(await updateSolicitacaoMembro(decisionId, { status: decisionStatus, decisionNote }));
+    }
+    const msg = decisionStatus === 'aprovada' ? 'Solicitação aprovada.' : 'Solicitação recusada.';
     closeModal();
     showToast(msg, 'success');
     renderApp();
@@ -3353,22 +3958,80 @@ async function handleSubmit(event) {
       fixedMembers: Math.max(1, Number(data.get('fixedMembers') || 1)),
     };
 
+    let savedCell = null;
     if (ui.modal.id) {
-      const cells = appState.cells.map((c) => (c.id === ui.modal.id ? { ...c, ...fields } : c));
+      const cells = appState.cells.map((c) => {
+        if (c.id === ui.modal.id) {
+          savedCell = { ...c, ...fields };
+          return savedCell;
+        }
+        return c;
+      });
       persist({ ...appState, cells });
+      if (ui.authUser && savedCell) notifyRemoteResult(await upsertCelula(savedCell));
       showToast('Célula atualizada.', 'success');
     } else {
-      const newCell = {
+      savedCell = {
         id: generateId('cel'),
         ...fields,
         meetings: [],
       };
-      persist({ ...appState, cells: [...appState.cells, newCell] });
+      persist({ ...appState, cells: [...appState.cells, savedCell] });
+      if (ui.authUser) notifyRemoteResult(await upsertCelula(savedCell));
       showToast('Nova célula criada.', 'success');
     }
     closeModal();
     renderApp();
   }
+}
+
+function applyAuthUser(user) {
+  if (!user) {
+    ui.authUser = null;
+    ui.role = 'visitante';
+    ui.sessionEmail = '';
+    syncBodyDensity(ui.role);
+    ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
+    return;
+  }
+  const baseRole = normalizeRoleId(user.role_base);
+  const sector = baseRole === 'supervisor' && SECTORS.includes(user.setor_designado) ? user.setor_designado : null;
+  ui.authUser = {
+    id: user.id,
+    email: user.email,
+    role_base: baseRole,
+    setor_designado: sector,
+    ativo: user.ativo !== false,
+  };
+  ui.sessionEmail = user.email;
+  ui.role = baseRole;
+  if (sector) {
+    ui.supervisorSector = sector;
+    ui.cellSector = sector;
+    const scoped = appState.cells.filter((c) => c.sector === sector);
+    ui.leaderCellId = scoped[0]?.id || '';
+  }
+  syncBodyDensity(ui.role);
+  ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
+}
+
+async function bootstrapSupabase() {
+  const sessionRes = await getCurrentSupabaseSession();
+  if (sessionRes.deactivated) {
+    showToast('Seu perfil está inativo em perfis_acesso.', 'error');
+  } else if (sessionRes.user) {
+    applyAuthUser(sessionRes.user);
+    renderApp();
+  }
+  await syncFromSupabase(true);
+  renderApp();
+
+  await onSupabaseAuthChange(async (session) => {
+    if (!session && ui.authUser) {
+      applyAuthUser(null);
+      renderApp();
+    }
+  });
 }
 
 /* Inicialização */
@@ -3381,3 +4044,4 @@ document.addEventListener('keydown', (e) => {
 });
 
 renderApp();
+bootstrapSupabase();
