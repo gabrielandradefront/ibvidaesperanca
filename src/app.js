@@ -91,6 +91,7 @@ const ui = {
   membershipFilter: 'pendente',
   financeFilter: 'todos',
   financeSubTab: 'caixa', // 'caixa' | 'simulador'
+  lastFinanceConfirmation: '',
   selectedScenarioId: appState.financeScenarios?.[0]?.id || '',
   // Confirmações inline (sem window.confirm)
   confirmDelete: null, // ex.: { type: 'tx' | 'act' | 'cell' | 'mtg' | 'reset', id: string }
@@ -98,6 +99,8 @@ const ui = {
   cropper: null,
   modal: null,
 };
+
+let pendingModalReceiptFile = null;
 
 const TABS_BY_ROLE = {
   visitante: [
@@ -126,6 +129,7 @@ const TABS_BY_ROLE = {
   ],
   pastor: [
     { id: 'executivo', label: 'Visão Geral', icon: 'barChart' },
+    { id: 'lideranca', label: 'Liderança', icon: 'users' },
     { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
     { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
@@ -133,6 +137,7 @@ const TABS_BY_ROLE = {
   ],
   desenvolvedor: [
     { id: 'config', label: 'Configurações', icon: 'settings' },
+    { id: 'lideranca', label: 'Liderança', icon: 'users' },
     { id: 'financeiro', label: 'Financeiro', icon: 'wallet' },
     { id: 'atividades', label: 'Atividades', icon: 'calendar' },
     { id: 'membresia', label: 'Membresia', icon: 'clipboard' },
@@ -186,6 +191,25 @@ function getActiveScope() {
 
 function isDeveloper() {
   return getActiveScope().baseRole === 'desenvolvedor';
+}
+
+function canManageLeadership() {
+  return ['pastor', 'desenvolvedor'].includes(getActiveScope().baseRole);
+}
+
+function formatCurrencyMask(raw) {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (!digits) return '';
+  const cents = Number(digits) / 100;
+  return cents.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function parseBRLInput(raw) {
+  const clean = String(raw ?? '').trim().replace(/\s/g, '').replace(/^R\$\s?/i, '');
+  if (!clean) return 0;
+  const normalized = clean.includes(',') ? clean.replace(/\./g, '').replace(',', '.') : clean;
+  const value = Number(normalized);
+  return Number.isFinite(value) ? value : 0;
 }
 
 function getLockedSector() {
@@ -462,10 +486,10 @@ function renderCellCard(cell, options = {}) {
               : ''
           }
           ${
-            showManage
+            showManage && canManageLeadership()
               ? `<button type="button" class="btn btn-outline btn-sm" data-action="open-edit-cell" data-id="${escapeHtml(cell.id)}">
                   ${icon('edit', 14)}
-                  <span>Editar</span>
+                  <span>Editar / Líder</span>
                 </button>
                 <button type="button" class="btn btn-danger btn-sm" data-action="ask-delete" data-type="cell" data-id="${escapeHtml(cell.id)}">
                   ${icon('trash', 14)}
@@ -1045,6 +1069,36 @@ function renderFinanceView(canEdit = false) {
 
     ${subTabNav}
 
+    ${
+      canEdit
+        ? `
+      <div class="finance-quick-actions">
+        <button type="button" class="btn-quick-tx btn-quick-income" data-action="open-finance-entry" data-tx-type="entrada">
+          ${icon('plus', 20)}
+          <span>Nova Entrada</span>
+        </button>
+        <button type="button" class="btn-quick-tx btn-quick-expense" data-action="open-finance-entry" data-tx-type="saida">
+          ${icon('minus', 20)}
+          <span>Nova Saída</span>
+        </button>
+      </div>
+      ${
+        ui.lastFinanceConfirmation
+          ? `<div class="finance-success-banner" role="status">
+              <div class="row-wrap" style="gap:8px; align-items:center;">
+                ${icon('check', 18)}
+                <span>${escapeHtml(ui.lastFinanceConfirmation)}</span>
+              </div>
+              <button type="button" class="icon-btn" style="width:30px; height:30px;" data-action="dismiss-finance-confirmation" aria-label="Fechar aviso">
+                ${icon('x', 15)}
+              </button>
+            </div>`
+          : ''
+      }
+    `
+        : ''
+    }
+
     <div class="stats-grid stats-grid-3">
       <div class="stat-card">
         <span class="stat-label">Entradas</span>
@@ -1061,20 +1115,100 @@ function renderFinanceView(canEdit = false) {
       </div>
     </div>
 
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('wallet', 16)} Lançamentos recentes</span>
+          <span class="summary-sub">${filtered.length} registro(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body">
+        <div class="filter-bar" style="padding:14px 0 8px;">
+          <div class="segmented" role="tablist" aria-label="Filtrar lançamentos financeiros">
+            <button type="button" class="seg-btn ${ui.financeFilter === 'todos' ? 'is-active' : ''}" data-action="filter-finance" data-value="todos">Todos</button>
+            <button type="button" class="seg-btn ${ui.financeFilter === 'entrada' ? 'is-active' : ''}" data-action="filter-finance" data-value="entrada">Entradas</button>
+            <button type="button" class="seg-btn ${ui.financeFilter === 'saida' ? 'is-active' : ''}" data-action="filter-finance" data-value="saida">Saídas</button>
+          </div>
+        </div>
+
+        ${
+          filtered.length > 0
+            ? `
+          <div class="recent-tx-list">
+            ${filtered
+              .map((tx) => {
+                const isConfirming = ui.confirmDelete?.type === 'tx' && ui.confirmDelete?.id === tx.id;
+                const isIncome = tx.type === 'entrada';
+                const costText = !isIncome ? (tx.costType === 'fixo' ? 'Gasto fixo' : 'Gasto flexível') : '';
+                const hasReceipt = Boolean(tx.receipt?.dataUrl || tx.receipt?.storagePath);
+                const receiptAction = hasReceipt
+                  ? `<button type="button" class="receipt-link" data-action="download-receipt" data-id="${escapeHtml(tx.id)}" title="${escapeHtml(tx.receipt.fileName || 'nota.pdf')}">
+                      ${icon('fileText', 13)}
+                      <span>PDF</span>
+                    </button>`
+                  : canEdit
+                    ? `<label class="btn btn-outline btn-sm" style="cursor:pointer; min-height:30px; padding:4px 9px; font-size:11px;">
+                        ${icon('upload', 12)}
+                        <span>Anexar</span>
+                        <input type="file" class="file-input-hidden" data-action="attach-receipt" data-id="${escapeHtml(tx.id)}" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
+                      </label>`
+                    : '';
+                const titleText = tx.description || tx.category || (isIncome ? 'Entrada' : 'Saída');
+                return `
+                  <div class="recent-tx-row">
+                    <div class="recent-tx-main">
+                      <span class="recent-tx-title">${escapeHtml(titleText)}</span>
+                      <span class="recent-tx-meta">
+                        <span>${escapeHtml(formatDateBR(tx.date))}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>${escapeHtml(tx.category || (isIncome ? 'Entrada' : 'Saída'))}</span>
+                        ${costText ? `<span aria-hidden="true">·</span><span class="cost-tag ${tx.costType === 'fixo' ? 'cost-tag-fixo' : 'cost-tag-flexivel'}">${escapeHtml(costText)}</span>` : ''}
+                      </span>
+                    </div>
+                    <div class="recent-tx-right">
+                      ${receiptAction}
+                      <span class="recent-tx-amount ${isIncome ? 'stat-green' : 'stat-danger'}">
+                        ${isIncome ? '+' : '-'} ${escapeHtml(formatBRL(tx.amount))}
+                      </span>
+                      ${
+                        canEdit
+                          ? isConfirming
+                            ? `<div class="row-wrap" style="gap:4px;">
+                                <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Sim</button>
+                                <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>
+                              </div>`
+                            : `<button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="tx" data-id="${escapeHtml(tx.id)}" aria-label="Excluir lançamento">
+                                ${icon('trash', 15)}
+                              </button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+            : `<div class="empty-state">${icon('wallet', 24)}<span>Nenhum lançamento registrado ainda.</span></div>`
+        }
+      </div>
+    </details>
+
     ${
       canEdit
         ? `
       <details class="collapsible">
         <summary>
           <div class="summary-left">
-            <span class="summary-title">${icon('wallet', 16)} Fontes de entrada e categorias de gasto</span>
+            <span class="summary-title">${icon('sliders', 16)} Fontes de entrada e categorias de gasto</span>
             <span class="summary-sub">${sources.length} fonte(s) · ${expenseCats.length} categoria(s)</span>
           </div>
           <span class="summary-chevron">${icon('chevronDown', 18)}</span>
         </summary>
         <div class="collapsible-body stack-md" style="padding-top:14px;">
           <div class="stack-sm">
-            <span class="label">Fontes de renda (fontes_renda)</span>
+            <span class="label">Fontes de entrada</span>
             <div class="source-chip-list">
               ${sources
                 .map((src) => {
@@ -1102,7 +1236,7 @@ function renderFinanceView(canEdit = false) {
           </div>
 
           <div class="stack-sm" style="padding-top:10px; border-top:1px solid var(--border-hairline);">
-            <span class="label">Categorias de gasto (categorias_gasto)</span>
+            <span class="label">Categorias de gasto</span>
             <div class="source-chip-list">
               ${expenseCats
                 .map((cat) => {
@@ -1130,165 +1264,9 @@ function renderFinanceView(canEdit = false) {
           </div>
         </div>
       </details>
-
-      <details class="collapsible" open>
-        <summary>
-          <div class="summary-left">
-            <span class="summary-title">${icon('plus', 16)} Novo lançamento</span>
-          </div>
-          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
-        </summary>
-        <div class="collapsible-body">
-          <form id="form-finance" class="form-grid form-grid-2" style="padding-top:14px;">
-            <div class="field">
-              <label class="label" for="fin-type">Tipo</label>
-              <select class="select" id="fin-type" name="type">
-                <option value="entrada">Entrada</option>
-                <option value="saida">Saída</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="label" for="fin-date">Data</label>
-              <input class="input" id="fin-date" name="date" type="date" required value="${escapeHtml(todayIso())}" />
-            </div>
-            <div class="field">
-              <label class="label" for="fin-category">Fonte / Categoria</label>
-              <select class="select" id="fin-category" name="category">
-                ${sources.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')}
-              </select>
-            </div>
-            <div class="field" id="fin-cost-type-wrap" style="display:none;">
-              <label class="label" for="fin-cost-type">Natureza do gasto</label>
-              <select class="select" id="fin-cost-type" name="costType">
-                <option value="fixo">Gasto fixo</option>
-                <option value="flexivel">Gasto flexível</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="label" for="fin-amount">Valor (R$)</label>
-              <input class="input mono" id="fin-amount" name="amount" type="number" step="0.01" min="0.01" required placeholder="0.00" />
-            </div>
-            <div class="field field-full">
-              <label class="label" for="fin-desc">Descrição</label>
-              <input class="input" id="fin-desc" name="description" required placeholder="Ex.: Dízimos culto dominical" />
-            </div>
-            <div class="field field-full">
-              <label class="label" for="fin-receipt">Nota fiscal / comprovante (opcional)</label>
-              <input class="input" id="fin-receipt" name="receipt" type="file" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
-              <span class="field-hint">Aceita JPG, JPEG, PNG ou PDF. Imagens são convertidas para PDF e enviadas ao bucket privado notas-fiscais-pdf.</span>
-            </div>
-            <div class="field-full">
-              <button type="submit" class="btn btn-primary">
-                ${icon('plus', 15)}
-                <span>Adicionar lançamento</span>
-              </button>
-            </div>
-          </form>
-        </div>
-      </details>
     `
         : ''
     }
-
-    <details class="collapsible" open>
-      <summary>
-        <div class="summary-left">
-          <span class="summary-title">${icon('wallet', 16)} Extrato de lançamentos</span>
-          <span class="summary-sub">${filtered.length} registro(s) exibido(s)</span>
-        </div>
-        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
-      </summary>
-      <div class="collapsible-body">
-        <div class="filter-bar" style="padding:14px 0 10px;">
-          <div class="segmented" role="tablist" aria-label="Filtrar lançamentos financeiros">
-            <button type="button" class="seg-btn ${ui.financeFilter === 'todos' ? 'is-active' : ''}" data-action="filter-finance" data-value="todos">Todos</button>
-            <button type="button" class="seg-btn ${ui.financeFilter === 'entrada' ? 'is-active' : ''}" data-action="filter-finance" data-value="entrada">Entradas</button>
-            <button type="button" class="seg-btn ${ui.financeFilter === 'saida' ? 'is-active' : ''}" data-action="filter-finance" data-value="saida">Saídas</button>
-          </div>
-        </div>
-
-        ${
-          filtered.length > 0
-            ? `
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Data</th>
-                  <th>Descrição</th>
-                  <th>Fonte / Categoria</th>
-                  <th>Tipo</th>
-                  <th>Nota fiscal</th>
-                  <th class="num">Valor</th>
-                  ${canEdit ? '<th class="num">Ações</th>' : ''}
-                </tr>
-              </thead>
-              <tbody>
-                ${filtered
-                  .map((tx) => {
-                    const isConfirming = ui.confirmDelete?.type === 'tx' && ui.confirmDelete?.id === tx.id;
-                    const costTag =
-                      tx.type === 'saida'
-                        ? `<span class="cost-tag ${tx.costType === 'fixo' ? 'cost-tag-fixo' : 'cost-tag-flexivel'}">${tx.costType === 'fixo' ? 'Fixo' : 'Flexível'}</span>`
-                        : '';
-                    const receiptCell = tx.receipt?.dataUrl
-                      ? `<button type="button" class="receipt-link" data-action="download-receipt" data-id="${escapeHtml(tx.id)}" title="${escapeHtml(tx.receipt.fileName || 'nota.pdf')}">
-                          ${icon('fileText', 13)}
-                          <span>PDF</span>
-                        </button>`
-                      : canEdit
-                        ? `<label class="btn btn-outline btn-sm" style="cursor:pointer; min-height:28px; padding:4px 8px; font-size:11px;">
-                            ${icon('upload', 12)}
-                            <span>Anexar</span>
-                            <input type="file" class="file-input-hidden" data-action="attach-receipt" data-id="${escapeHtml(tx.id)}" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
-                          </label>`
-                        : '<span style="color:var(--text-muted); font-size:12px;">—</span>';
-                    return `
-                      <tr>
-                        <td class="tabular">${escapeHtml(formatDateBR(tx.date))}</td>
-                        <td>${escapeHtml(tx.description)}</td>
-                        <td style="color:var(--text-secondary);">${escapeHtml(tx.category)}</td>
-                        <td>
-                          <div class="row-wrap" style="gap:6px; align-items:center;">
-                            <span class="status-text ${tx.type === 'entrada' ? 'status-aprovada' : 'status-recusada'}">
-                              ${tx.type === 'entrada' ? 'Entrada' : 'Saída'}
-                            </span>
-                            ${costTag}
-                          </div>
-                        </td>
-                        <td>${receiptCell}</td>
-                        <td class="num mono ${tx.type === 'entrada' ? 'stat-green' : 'stat-danger'}">
-                          ${tx.type === 'entrada' ? '+' : '-'} ${escapeHtml(formatBRL(tx.amount))}
-                        </td>
-                        ${
-                          canEdit
-                            ? `<td class="num">
-                                ${
-                                  isConfirming
-                                    ? `<div class="row-wrap" style="justify-content:flex-end;">
-                                        <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
-                                        <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>
-                                      </div>`
-                                    : `<button type="button" class="btn btn-ghost btn-sm" data-action="ask-delete" data-type="tx" data-id="${escapeHtml(tx.id)}" aria-label="Excluir lançamento">
-                                        ${icon('trash', 15)}
-                                      </button>`
-                                }
-                              </td>`
-                            : ''
-                        }
-                      </tr>
-                    `;
-                  })
-                  .join('')}
-              </tbody>
-            </table>
-          </div>
-        `
-            : `<div class="empty-state">${icon('wallet', 24)}<span>Nenhum lançamento encontrado para este filtro.</span></div>`
-        }
-      </div>
-    </details>
-
     ${renderPixCard()}
   `;
 }
@@ -2328,6 +2306,118 @@ function renderAdminConfig() {
   `;
 }
 
+function renderLeadershipManagement() {
+  if (!canManageLeadership()) {
+    return `<div class="empty-state">${icon('lock', 24)}<span>Acesso restrito a Pastores e Desenvolvedores.</span></div>`;
+  }
+
+  const supervisors = (appState.emailPermissions || []).filter(
+    (p) => normalizeRoleId(p.baseRole) === 'supervisor'
+  );
+
+  return `
+    <div class="page-header">
+      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+        <h1 class="page-title">Liderança e células</h1>
+        <button type="button" class="btn btn-primary btn-sm" data-action="open-new-cell">
+          ${icon('plus', 14)}
+          <span>Nova célula</span>
+        </button>
+      </div>
+    </div>
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('shield', 16)} Supervisores de setor</span>
+          <span class="summary-sub">${supervisors.length} supervisor(es) cadastrado(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <p class="field-hint" style="margin:0;">
+          Todo supervisor precisa estar vinculado a um setor (<strong>Azul</strong>, <strong>Verde</strong> ou <strong>Vermelho</strong>). Alterações atualizam <code>perfis_acesso</code>.
+        </p>
+
+        <form id="form-supervisor-assignment" class="form-grid form-grid-3">
+          <div class="field">
+            <label class="label" for="sup-assign-email">E-mail do supervisor</label>
+            <input class="input" id="sup-assign-email" name="email" type="email" required placeholder="supervisor@ibve.org.br" />
+          </div>
+          <div class="field">
+            <label class="label" for="sup-assign-sector">Setor designado</label>
+            <select class="select" id="sup-assign-sector" name="sector" required>
+              <option value="">Selecione o setor</option>
+              ${SECTORS.map((sec) => `<option value="${escapeHtml(sec)}">Setor ${escapeHtml(sec)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <button type="submit" class="btn btn-primary btn-sm" style="min-height:42px;">
+              ${icon('check', 15)}
+              <span>Salvar supervisor</span>
+            </button>
+          </div>
+        </form>
+
+        ${
+          supervisors.length > 0
+            ? `<div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>E-mail</th>
+                      <th>Setor designado</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${supervisors
+                      .map((sup) => {
+                        const activeLabel =
+                          sup.ativo === false
+                            ? '<span class="status-text status-recusada">Inativo</span>'
+                            : '<span class="status-text status-aprovada">Ativo</span>';
+                        return `
+                          <tr>
+                            <td class="mono" style="font-size:12px;">${escapeHtml(sup.email)}</td>
+                            <td>
+                              <select class="select leadership-sector-select" data-action="change-supervisor-sector" data-email="${escapeHtml(sup.email)}" aria-label="Setor de ${escapeHtml(sup.email)}">
+                                ${SECTORS.map(
+                                  (sec) =>
+                                    `<option value="${escapeHtml(sec)}" ${sup.sector === sec ? 'selected' : ''}>Setor ${escapeHtml(sec)}</option>`
+                                ).join('')}
+                              </select>
+                            </td>
+                            <td>${activeLabel}</td>
+                          </tr>
+                        `;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`
+            : `<div class="empty-state">${icon('shield', 22)}<span>Nenhum supervisor cadastrado ainda.</span></div>`
+        }
+      </div>
+    </details>
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('users', 16)} Células e líderes responsáveis</span>
+          <span class="summary-sub">${appState.cells.length} célula(s) cadastrada(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="grid-2">
+          ${appState.cells.map((c) => renderCellCard(c, { showAlerts: true, showWhatsApp: true, showManage: true })).join('')}
+        </div>
+      </div>
+    </details>
+  `;
+}
+
 function renderAdmin() {
   if (ui.tab === 'atividades') return renderActivitiesView(true);
   if (ui.tab === 'membresia') return renderMembershipQueue(true);
@@ -2339,6 +2429,7 @@ function renderDesenvolvedor() {
   if (ui.tab === 'atividades') return renderActivitiesView(true);
   if (ui.tab === 'membresia') return renderMembershipQueue(true);
   if (ui.tab === 'financeiro') return renderFinanceView(true);
+  if (ui.tab === 'lideranca') return renderLeadershipManagement();
   if (ui.tab === 'executivo') return renderPastor();
   return renderAdminConfig();
 }
@@ -2346,6 +2437,7 @@ function renderDesenvolvedor() {
 function renderPastor() {
   if (ui.tab === 'membresia') return renderMembershipQueue(true);
   if (ui.tab === 'financeiro') return renderFinanceView(false);
+  if (ui.tab === 'lideranca') return renderLeadershipManagement();
   if (ui.tab === 'atividades') return renderActivitiesView(false);
 
   const allAlerts = collectAllAlerts(appState.cells);
@@ -2362,7 +2454,17 @@ function renderPastor() {
 
   return `
     <div class="page-header">
-      <h1 class="page-title">Visão geral</h1>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+        <h1 class="page-title">Visão geral</h1>
+        ${
+          canManageLeadership()
+            ? `<button type="button" class="btn btn-outline btn-sm" data-action="go-tab" data-tab="lideranca">
+                ${icon('users', 14)}
+                <span>Gerenciar líderes e supervisores</span>
+              </button>`
+            : ''
+        }
+      </div>
     </div>
 
     <div class="stats-grid stats-grid-4">
@@ -2466,6 +2568,7 @@ function renderPastor() {
 function closeModal() {
   ui.modal = null;
   ui.cropper = null;
+  pendingModalReceiptFile = null;
   const modalRoot = document.getElementById('modal-root');
   if (modalRoot) modalRoot.innerHTML = '';
 }
@@ -2566,13 +2669,162 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'finance-entry') {
+    const m = ui.modal;
+    const isIncome = m.txType === 'entrada';
+    const items = isIncome
+      ? appState.financeSources || DEFAULT_INCOME_SOURCES
+      : appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
+    const chipSelectedClass = isIncome ? 'is-selected-in' : 'is-selected-out';
+    const submitLabel = m.saving
+      ? 'Salvando...'
+      : isIncome
+        ? 'Salvar Entrada'
+        : 'Salvar Saída';
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-fin-entry">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-fin-entry">${isIncome ? 'Nova Entrada' : 'Nova Saída'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-finance-guided" class="stack-md" novalidate>
+            <div class="field">
+              <label class="label" for="guided-amount">1. Valor</label>
+              <div class="finance-amount-wrap ${isIncome ? 'is-income' : 'is-expense'}">
+                <span class="finance-amount-prefix">R$</span>
+                <input
+                  class="finance-amount-input"
+                  id="guided-amount"
+                  name="amountDisplay"
+                  type="text"
+                  inputmode="numeric"
+                  placeholder="0,00"
+                  autocomplete="off"
+                  value="${escapeHtml(m.amountText || '')}"
+                />
+              </div>
+            </div>
+
+            ${
+              !isIncome
+                ? `<div class="field">
+                    <span class="label">2. Tipo de gasto</span>
+                    <div class="finance-nature-toggle">
+                      <button type="button" class="nature-btn ${m.costType === 'fixo' ? 'is-active' : ''}" data-action="pick-fin-cost-type" data-value="fixo">
+                        Gasto fixo
+                      </button>
+                      <button type="button" class="nature-btn ${m.costType !== 'fixo' ? 'is-active' : ''}" data-action="pick-fin-cost-type" data-value="flexivel">
+                        Gasto flexível
+                      </button>
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            <div class="field">
+              <span class="label">${isIncome ? '2. De onde veio esse valor?' : 'Motivo da saída'}</span>
+              <div class="chip-picker">
+                ${items
+                  .map(
+                    (item) => `
+                  <button
+                    type="button"
+                    class="chip-btn ${!m.customMode && m.category === item ? chipSelectedClass : ''}"
+                    data-action="pick-fin-category"
+                    data-value="${escapeHtml(item)}"
+                  >${escapeHtml(item)}</button>
+                `
+                  )
+                  .join('')}
+                <button
+                  type="button"
+                  class="chip-btn chip-btn-other ${m.customMode ? chipSelectedClass : ''}"
+                  data-action="pick-fin-category"
+                  data-value="__OUTRA__"
+                >+ Outra</button>
+              </div>
+              ${
+                m.customMode
+                  ? `<input
+                      class="input"
+                      id="guided-custom-category"
+                      name="customCategory"
+                      type="text"
+                      style="margin-top:8px;"
+                      placeholder="${isIncome ? 'Digite o nome da nova fonte' : 'Digite o nome da nova categoria'}"
+                      value="${escapeHtml(m.customName || '')}"
+                    />`
+                  : ''
+              }
+            </div>
+
+            <div class="field">
+              <label class="label" for="guided-date">3. Data</label>
+              <input class="input" id="guided-date" name="date" type="date" value="${escapeHtml(m.date || todayIso())}" />
+            </div>
+
+            <div class="field">
+              <span class="label">4. Comprovante / Nota Fiscal (opcional)</span>
+              <input
+                type="file"
+                id="guided-receipt"
+                class="file-input-hidden"
+                accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
+              />
+              <label for="guided-receipt" class="receipt-picker-btn ${m.receiptName ? 'has-file' : ''}">
+                ${icon(m.receiptName ? 'check' : 'upload', 18)}
+                <span>${m.receiptName ? `Anexado: ${escapeHtml(m.receiptName)}` : 'Anexar foto ou PDF'}</span>
+              </label>
+              <span class="field-hint">Fotos (JPG ou PNG) são convertidas automaticamente para PDF.</span>
+            </div>
+
+            <div class="field">
+              <label class="label" for="guided-desc">5. Descrição curta (opcional)</label>
+              <input
+                class="input"
+                id="guided-desc"
+                name="description"
+                type="text"
+                placeholder="${isIncome ? 'Ex.: Culto de domingo' : 'Ex.: Conta de energia de dezembro'}"
+                value="${escapeHtml(m.description || '')}"
+              />
+            </div>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal" ${m.saving ? 'disabled' : ''}>Cancelar</button>
+              <button
+                type="submit"
+                class="btn ${isIncome ? 'btn-quick-income' : 'btn-quick-expense'}"
+                style="min-height:46px; padding:0 20px; border-radius:var(--radius-control); font-size:15px;"
+                ${m.saving ? 'disabled' : ''}
+              >
+                ${icon('check', 16)}
+                <span>${submitLabel}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'cell') {
+    if (!canManageLeadership()) {
+      closeModal();
+      return;
+    }
     const existing = ui.modal.id ? appState.cells.find((c) => c.id === ui.modal.id) : null;
+    const leaderSuggestions = [
+      ...new Set(appState.cells.map((c) => c.leaderName).filter(Boolean)),
+    ];
     modalRoot.innerHTML = `
       <div class="modal-backdrop" data-action="close-modal-backdrop">
         <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-cell">
           <div class="modal-head">
-            <h2 class="modal-title" id="modal-title-cell">${existing ? 'Editar célula' : 'Nova célula'}</h2>
+            <h2 class="modal-title" id="modal-title-cell">${existing ? 'Editar célula e líder' : 'Nova célula'}</h2>
             <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
           </div>
           <form id="form-cell" class="form-grid form-grid-2">
@@ -2582,8 +2834,8 @@ function renderModal() {
             </div>
             <div class="field">
               <label class="label" for="cell-sector">Setor</label>
-              <select class="select" id="cell-sector" name="sector">
-                ${SECTORS.map((s) => `<option value="${escapeHtml(s)}" ${existing?.sector === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+              <select class="select" id="cell-sector" name="sector" required>
+                ${SECTORS.map((s) => `<option value="${escapeHtml(s)}" ${existing?.sector === s ? 'selected' : ''}>Setor ${escapeHtml(s)}</option>`).join('')}
               </select>
             </div>
             <div class="field">
@@ -2603,8 +2855,11 @@ function renderModal() {
               <input class="input" id="cell-schedule" name="schedule" required value="${escapeHtml(existing?.schedule || '')}" placeholder="Ex.: Quinta-feira, 20h00" />
             </div>
             <div class="field">
-              <label class="label" for="cell-leader">Nome do líder</label>
-              <input class="input" id="cell-leader" name="leaderName" required value="${escapeHtml(existing?.leaderName || '')}" />
+              <label class="label" for="cell-leader">Líder responsável</label>
+              <input class="input" id="cell-leader" name="leaderName" list="leader-suggestions" required value="${escapeHtml(existing?.leaderName || '')}" placeholder="Nome do líder" />
+              <datalist id="leader-suggestions">
+                ${leaderSuggestions.map((name) => `<option value="${escapeHtml(name)}"></option>`).join('')}
+              </datalist>
             </div>
             <div class="field field-full">
               <label class="label" for="cell-phone">WhatsApp do líder (com DDD)</label>
@@ -3306,6 +3561,7 @@ async function handleClick(event) {
       if (ui.authUser) notifyRemoteResult(await deleteAtividade(pending.id));
       showToast('Atividade removida.', 'success');
     } else if (pending.type === 'cell') {
+      if (!canManageLeadership()) return;
       persist({
         ...appState,
         cells: appState.cells.filter((c) => c.id !== pending.id),
@@ -3337,6 +3593,57 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'open-finance-entry') {
+    const txType = target.dataset.txType === 'saida' ? 'saida' : 'entrada';
+    const items =
+      txType === 'entrada'
+        ? appState.financeSources || DEFAULT_INCOME_SOURCES
+        : appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
+    pendingModalReceiptFile = null;
+    ui.modal = {
+      type: 'finance-entry',
+      txType,
+      amountText: '',
+      category: items[0] || '',
+      customMode: false,
+      customName: '',
+      costType: 'flexivel',
+      date: todayIso(),
+      description: '',
+      receiptName: '',
+      saving: false,
+    };
+    renderModal();
+    setTimeout(() => document.getElementById('guided-amount')?.focus(), 40);
+    return;
+  }
+
+  if (action === 'pick-fin-category' && ui.modal?.type === 'finance-entry') {
+    const val = target.dataset.value || '';
+    if (val === '__OUTRA__') {
+      ui.modal.customMode = true;
+      renderModal();
+      setTimeout(() => document.getElementById('guided-custom-category')?.focus(), 20);
+    } else {
+      ui.modal.customMode = false;
+      ui.modal.category = val;
+      renderModal();
+    }
+    return;
+  }
+
+  if (action === 'pick-fin-cost-type' && ui.modal?.type === 'finance-entry') {
+    ui.modal.costType = target.dataset.value === 'fixo' ? 'fixo' : 'flexivel';
+    renderModal();
+    return;
+  }
+
+  if (action === 'dismiss-finance-confirmation') {
+    ui.lastFinanceConfirmation = '';
+    renderApp();
+    return;
+  }
+
   if (action === 'open-decision') {
     ui.modal = { type: 'decision', id: target.dataset.id, decision: target.dataset.decision };
     renderModal();
@@ -3344,12 +3651,14 @@ async function handleClick(event) {
   }
 
   if (action === 'open-new-cell') {
+    if (!canManageLeadership()) return;
     ui.modal = { type: 'cell', id: null };
     renderModal();
     return;
   }
 
   if (action === 'open-edit-cell') {
+    if (!canManageLeadership()) return;
     ui.modal = { type: 'cell', id: target.dataset.id };
     renderModal();
     return;
@@ -3622,6 +3931,39 @@ async function handleChange(event) {
     };
     reader.readAsText(file);
     el.value = '';
+    return;
+  }
+
+  if (el.id === 'guided-receipt' && el.files && el.files[0] && ui.modal?.type === 'finance-entry') {
+    pendingModalReceiptFile = el.files[0];
+    ui.modal.receiptName = el.files[0].name;
+    renderModal();
+    return;
+  }
+
+  if (el.dataset.action === 'change-supervisor-sector') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem alterar o setor do supervisor.', 'error');
+      return;
+    }
+    const email = String(el.dataset.email || '').trim().toLowerCase();
+    const sector = String(el.value || '').trim();
+    if (!email || !SECTORS.includes(sector)) return;
+    let updatedProfile = null;
+    const nextList = (appState.emailPermissions || []).map((p) => {
+      if (String(p.email || '').toLowerCase() === email) {
+        updatedProfile = { ...p, baseRole: 'supervisor', sector };
+        return updatedProfile;
+      }
+      return p;
+    });
+    persist({ ...appState, emailPermissions: nextList });
+    if (ui.authUser && updatedProfile) {
+      notifyRemoteResult(await upsertPerfilAcesso(updatedProfile));
+    }
+    showToast(`Setor de ${email} alterado para Setor ${sector}.`, 'success');
+    renderApp();
+    return;
   }
 }
 
@@ -3640,6 +3982,26 @@ function handleInput(event) {
       } catch {
         // ignore
       }
+    }
+    return;
+  }
+  if (ui.modal?.type === 'finance-entry') {
+    if (el.id === 'guided-amount') {
+      const formatted = formatCurrencyMask(el.value);
+      ui.modal.amountText = formatted;
+      el.value = formatted;
+      return;
+    }
+    if (el.id === 'guided-custom-category') {
+      ui.modal.customName = el.value;
+      return;
+    }
+    if (el.id === 'guided-date') {
+      ui.modal.date = el.value;
+      return;
+    }
+    if (el.id === 'guided-desc') {
+      ui.modal.description = el.value;
     }
   }
 }
@@ -3770,6 +4132,140 @@ async function handleSubmit(event) {
     persist({ ...appState, expenseCategories: [...current, name] });
     if (ui.authUser) notifyRemoteResult(await insertCategoriaGasto(name));
     showToast(`Categoria "${name}" adicionada.`, 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-finance-guided' && ui.modal?.type === 'finance-entry') {
+    event.preventDefault();
+    const m = ui.modal;
+    const isIncome = m.txType === 'entrada';
+    const amount = parseBRLInput(m.amountText || '');
+    if (amount <= 0) {
+      showToast('Digite um valor maior que zero.', 'error');
+      document.getElementById('guided-amount')?.focus();
+      return;
+    }
+
+    let category = m.category;
+    if (m.customMode) {
+      const customName = String(m.customName || '').trim();
+      if (!customName) {
+        showToast(
+          isIncome ? 'Digite o nome da nova fonte de entrada.' : 'Digite o nome da nova categoria de gasto.',
+          'error'
+        );
+        document.getElementById('guided-custom-category')?.focus();
+        return;
+      }
+      category = customName;
+      if (isIncome) {
+        const current = appState.financeSources || [...DEFAULT_INCOME_SOURCES];
+        if (!current.some((s) => s.toLowerCase() === customName.toLowerCase())) {
+          persist({ ...appState, financeSources: [...current, customName] });
+          if (ui.authUser) notifyRemoteResult(await insertFonteRenda(customName));
+        }
+      } else {
+        const current = appState.expenseCategories || [...DEFAULT_EXPENSE_CATEGORIES];
+        if (!current.some((s) => s.toLowerCase() === customName.toLowerCase())) {
+          persist({ ...appState, expenseCategories: [...current, customName] });
+          if (ui.authUser) notifyRemoteResult(await insertCategoriaGasto(customName));
+        }
+      }
+    }
+
+    if (!category) {
+      showToast('Escolha uma origem ou motivo.', 'error');
+      return;
+    }
+
+    const date = String(m.date || todayIso());
+    const description = String(m.description || '').trim() || category;
+    const txId = generateId('fin');
+
+    m.saving = true;
+    renderModal();
+
+    let receipt = null;
+    if (pendingModalReceiptFile) {
+      const result = await normalizeReceiptToPdfBlob(pendingModalReceiptFile, {
+        description,
+        date,
+        amount,
+      });
+      if (!result.ok) {
+        m.saving = false;
+        renderModal();
+        showToast(result.error || 'Erro ao processar comprovante.', 'error');
+        return;
+      }
+      receipt = result.receipt;
+      if (ui.authUser && result.blob) {
+        const year = String(date || todayIso()).slice(0, 4);
+        const uploadRes = await uploadNotaFiscalPdf(result.blob, year, txId);
+        if (uploadRes.ok) {
+          receipt = {
+            ...receipt,
+            storagePath: uploadRes.storagePath,
+            bucket: uploadRes.bucket,
+            dataUrl: null,
+          };
+        } else {
+          notifyRemoteResult(uploadRes);
+        }
+      }
+    }
+
+    const tx = {
+      id: txId,
+      type: m.txType,
+      date,
+      category,
+      costType: isIncome ? null : m.costType === 'fixo' ? 'fixo' : 'flexivel',
+      description,
+      amount,
+      receipt,
+    };
+
+    persist({ ...appState, financeTransactions: [tx, ...appState.financeTransactions] });
+    if (ui.authUser) notifyRemoteResult(await upsertLancamentoFinanceiro(tx));
+
+    const confirmationMsg = `${isIncome ? 'Entrada' : 'Saída'} de ${formatBRL(amount)} salva com sucesso!`;
+    ui.lastFinanceConfirmation = confirmationMsg;
+    ui.financeFilter = 'todos';
+    closeModal();
+    showToast(confirmationMsg, 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-supervisor-assignment') {
+    event.preventDefault();
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem gerenciar supervisores.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const email = String(data.get('email') || '').trim().toLowerCase();
+    const sector = String(data.get('sector') || '').trim();
+    if (!email) return;
+    if (!SECTORS.includes(sector)) {
+      showToast('Vincule o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
+      return;
+    }
+    const list = appState.emailPermissions || [];
+    const existingIdx = list.findIndex((p) => String(p.email || '').toLowerCase() === email);
+    const perfil =
+      existingIdx >= 0
+        ? { ...list[existingIdx], email, baseRole: 'supervisor', sector, ativo: true }
+        : { id: generateId('perm'), email, baseRole: 'supervisor', sector, ativo: true };
+    const nextList =
+      existingIdx >= 0
+        ? list.map((p, idx) => (idx === existingIdx ? perfil : p))
+        : [...list, perfil];
+    persist({ ...appState, emailPermissions: nextList });
+    if (ui.authUser) notifyRemoteResult(await upsertPerfilAcesso(perfil));
+    showToast(`Supervisor ${email} vinculado ao Setor ${sector}.`, 'success');
     renderApp();
     return;
   }
@@ -4046,6 +4542,10 @@ async function handleSubmit(event) {
 
   if (form.id === 'form-cell' && ui.modal?.type === 'cell') {
     event.preventDefault();
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem editar células e líderes.', 'error');
+      return;
+    }
     const data = new FormData(form);
     const fields = {
       name: String(data.get('name') || '').trim(),
