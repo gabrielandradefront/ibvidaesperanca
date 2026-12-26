@@ -89,6 +89,9 @@ const ui = {
   supervisorOnlyAlerts: false,
   leaderCellId: appState.cells[0]?.id || '',
   membershipFilter: 'pendente',
+  membershipListOpen: false,
+  membershipSearch: '',
+  membershipSort: 'recentes', // 'az' | 'recentes'
   financeFilter: 'todos',
   financeSubTab: 'caixa', // 'caixa' | 'simulador'
   lastFinanceConfirmation: '',
@@ -210,6 +213,286 @@ function parseBRLInput(raw) {
   const normalized = clean.includes(',') ? clean.replace(/\./g, '').replace(',', '.') : clean;
   const value = Number(normalized);
   return Number.isFinite(value) ? value : 0;
+}
+
+function canDownloadMetrics() {
+  if (!ui.authUser) return false;
+  return (
+    getRoleLevel(ui.role) >= getRoleLevel('lider') &&
+    getRoleLevel(getActiveScope().baseRole) >= getRoleLevel('lider')
+  );
+}
+
+function renderDownloadMetricsButton(scopeOverride = '', label = 'Baixar métricas') {
+  if (!canDownloadMetrics()) return '';
+  return `<button type="button" class="btn btn-outline btn-sm" data-action="download-metrics-csv" data-scope="${escapeHtml(scopeOverride)}">
+    ${icon('download', 14)}
+    <span>${escapeHtml(label)}</span>
+  </button>`;
+}
+
+function csvCell(value) {
+  let str = String(value ?? '').replace(/\r?\n/g, ' ');
+  // Previne injeção de fórmula em planilhas Excel/LibreOffice
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[;"\n\r]/.test(str)) {
+    str = `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function formatCsvNumber(num) {
+  const n = Number(num || 0);
+  return Number.isFinite(n) ? n.toFixed(2).replace('.', ',') : '0,00';
+}
+
+function triggerCsvDownload(fileName, rows) {
+  const bom = '\uFEFF';
+  const body = rows.map((row) => row.map(csvCell).join(';')).join('\r\n');
+  const blob = new Blob([bom + body], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function exportMetricsCsv(requestedScope = '') {
+  if (!canDownloadMetrics()) {
+    showToast('Download de métricas não disponível neste nível.', 'error');
+    return;
+  }
+
+  const activeScope = getActiveScope();
+  const baseLevel = getRoleLevel(activeScope.baseRole);
+  const allowedScope =
+    requestedScope === 'sistema' && activeScope.baseRole === 'desenvolvedor'
+      ? 'sistema'
+      : ui.role;
+
+  const stamp = todayIso();
+
+  if (allowedScope === 'lider') {
+    const scopedCells = getScopedCells();
+    const cell = scopedCells.find((c) => c.id === ui.leaderCellId) || scopedCells[0];
+    if (!cell) {
+      showToast('Nenhuma célula disponível para exportar.', 'error');
+      return;
+    }
+    const summary = getCellSummary(cell);
+    const rows = [
+      ['MÉTRICAS DA CÉLULA', cell.name],
+      ['Data de exportação', formatDateBR(stamp)],
+      ['Setor', cell.sector],
+      ['Bairro', cell.neighborhood || ''],
+      ['Líder', cell.leaderName || ''],
+      ['Membros fixos', cell.fixedMembers ?? 0],
+      ['Última presença', summary.latestPresent !== null ? summary.latestPresent : '—'],
+      ['Alertas ativos', summary.alerts.map((a) => a.label).join(' | ') || 'Nenhum'],
+      [],
+      ['HISTÓRICO DE ENCONTROS'],
+      ['Data', 'Membros Fixos', 'Presentes', 'Observações'],
+      ...[...getSortedMeetings(cell)].reverse().map((m) => [
+        formatDateBR(m.date),
+        m.fixedMembers ?? cell.fixedMembers ?? 0,
+        m.present ?? 0,
+        m.notes || '',
+      ]),
+    ];
+    const safeName = String(cell.name || 'celula').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    triggerCsvDownload(`ibve-celula-${safeName}-${stamp}.csv`, rows);
+    showToast('Métricas da célula exportadas em CSV.', 'success');
+    return;
+  }
+
+  if (allowedScope === 'supervisor' && baseLevel >= getRoleLevel('supervisor')) {
+    const lockedSector = getLockedSector();
+    const scopedCells = getScopedCells();
+    const effectiveSector = lockedSector || ui.supervisorSector;
+    const cells = lockedSector
+      ? scopedCells
+      : effectiveSector === 'Todos'
+        ? scopedCells
+        : scopedCells.filter((c) => c.sector === effectiveSector);
+    const sectorAlerts = collectAllAlerts(cells);
+    const totalFixed = cells.reduce((s, c) => s + Number(c.fixedMembers || 0), 0);
+    const totalPresent = cells.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0);
+    const sectorLabel = lockedSector || effectiveSector || 'Todos';
+
+    const rows = [
+      ['MÉTRICAS DO SETOR', sectorLabel],
+      ['Data de exportação', formatDateBR(stamp)],
+      ['Total de células', cells.length],
+      ['Total de membros fixos', totalFixed],
+      ['Última presença somada', totalPresent],
+      ['Alertas ativos', sectorAlerts.length],
+      [],
+      ['CÉLULAS'],
+      ['Célula', 'Setor', 'Bairro', 'Líder', 'Membros Fixos', 'Última Presença', 'Alertas'],
+      ...cells.map((c) => {
+        const s = getCellSummary(c);
+        return [
+          c.name,
+          c.sector,
+          c.neighborhood || '',
+          c.leaderName || '',
+          c.fixedMembers ?? 0,
+          s.latestPresent !== null ? s.latestPresent : '—',
+          s.alerts.map((a) => a.label).join(' | ') || 'Nenhum',
+        ];
+      }),
+    ];
+    triggerCsvDownload(`ibve-setor-${String(sectorLabel).toLowerCase()}-${stamp}.csv`, rows);
+    showToast(`Métricas do setor ${sectorLabel} exportadas em CSV.`, 'success');
+    return;
+  }
+
+  if (allowedScope === 'financeiro' && baseLevel >= getRoleLevel('financeiro')) {
+    const txs = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const totals = computeFinanceTotals(txs);
+    const fixedTotal = txs.filter((t) => t.type === 'saida' && t.costType === 'fixo').reduce((s, t) => s + Number(t.amount || 0), 0);
+    const flexTotal = txs.filter((t) => t.type === 'saida' && t.costType !== 'fixo').reduce((s, t) => s + Number(t.amount || 0), 0);
+
+    const byCategory = new Map();
+    for (const tx of txs) {
+      const key = `${tx.type === 'entrada' ? 'Entrada' : 'Saída'}|${tx.category || 'Sem categoria'}`;
+      byCategory.set(key, (byCategory.get(key) || 0) + Number(tx.amount || 0));
+    }
+
+    const rows = [
+      ['RESUMO FINANCEIRO IBVE'],
+      ['Data de exportação', formatDateBR(stamp)],
+      ['Total Entradas (R$)', formatCsvNumber(totals.income)],
+      ['Total Saídas (R$)', formatCsvNumber(totals.expense)],
+      ['Saídas Fixas (R$)', formatCsvNumber(fixedTotal)],
+      ['Saídas Flexíveis (R$)', formatCsvNumber(flexTotal)],
+      ['Saldo Atual (R$)', formatCsvNumber(totals.balance)],
+      [],
+      ['TOTAIS POR CATEGORIA / FONTE'],
+      ['Tipo', 'Categoria / Fonte', 'Total (R$)'],
+      ...[...byCategory.entries()].map(([key, val]) => {
+        const [tipo, cat] = key.split('|');
+        return [tipo, cat, formatCsvNumber(val)];
+      }),
+      [],
+      ['HISTÓRICO DE LANÇAMENTOS'],
+      ['Data', 'Tipo', 'Natureza', 'Categoria / Fonte', 'Descrição', 'Valor (R$)', 'Comprovante'],
+      ...txs.map((t) => [
+        formatDateBR(t.date),
+        t.type === 'entrada' ? 'Entrada' : 'Saída',
+        t.type === 'saida' ? (t.costType === 'fixo' ? 'Gasto fixo' : 'Gasto flexível') : '—',
+        t.category || '',
+        t.description || '',
+        formatCsvNumber(t.type === 'entrada' ? t.amount : -Number(t.amount || 0)),
+        t.receipt?.fileName || (t.receipt?.storagePath ? 'PDF anexado' : 'Sem anexo'),
+      ]),
+    ];
+    triggerCsvDownload(`ibve-financeiro-${stamp}.csv`, rows);
+    showToast('Métricas financeiras exportadas em CSV.', 'success');
+    return;
+  }
+
+  if (
+    (allowedScope === 'pastor' && baseLevel >= getRoleLevel('pastor')) ||
+    (allowedScope === 'sistema' && baseLevel >= getRoleLevel('desenvolvedor')) ||
+    (allowedScope === 'desenvolvedor' && baseLevel >= getRoleLevel('desenvolvedor'))
+  ) {
+    const isSystem = allowedScope === 'sistema' || allowedScope === 'desenvolvedor';
+    const totalFixed = appState.cells.reduce((s, c) => s + Number(c.fixedMembers || 0), 0);
+    const totalPresent = appState.cells.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0);
+    const allAlerts = collectAllAlerts(appState.cells);
+    const totals = computeFinanceTotals(appState.financeTransactions);
+    const memCounts = {
+      total: appState.membershipRequests.length,
+      pendente: appState.membershipRequests.filter((r) => r.status === 'pendente').length,
+      aprovada: appState.membershipRequests.filter((r) => r.status === 'aprovada').length,
+      recusada: appState.membershipRequests.filter((r) => r.status === 'recusada').length,
+    };
+
+    const rows = [
+      [isSystem ? 'MÉTRICAS CONSOLIDADAS DO SISTEMA IBVE' : 'VISÃO CONSOLIDADA PASTORAL IBVE'],
+      ['Data de exportação', formatDateBR(stamp)],
+      ['Total de células', appState.cells.length],
+      ['Membros fixos em células', totalFixed],
+      ['Última presença total', totalPresent],
+      ['Alertas ativos', allAlerts.length],
+      ['Solicitações de membresia (total)', memCounts.total],
+      ['Membresia pendentes', memCounts.pendente],
+      ['Membresia aprovadas', memCounts.aprovada],
+      ['Membresia recusadas', memCounts.recusada],
+      ['Saldo financeiro atual (R$)', formatCsvNumber(totals.balance)],
+      [],
+      ['RESUMO POR SETOR'],
+      ['Setor', 'Células', 'Membros Fixos', 'Última Presença', 'Alertas'],
+      ...SECTORS.map((sec) => {
+        const list = appState.cells.filter((c) => c.sector === sec);
+        return [
+          sec,
+          list.length,
+          list.reduce((s, c) => s + Number(c.fixedMembers || 0), 0),
+          list.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0),
+          collectAllAlerts(list).length,
+        ];
+      }),
+      [],
+      ['CÉLULAS E LIDERANÇA'],
+      ['Célula', 'Setor', 'Bairro', 'Líder', 'Membros Fixos', 'Última Presença', 'Alertas'],
+      ...appState.cells.map((c) => {
+        const s = getCellSummary(c);
+        return [
+          c.name,
+          c.sector,
+          c.neighborhood || '',
+          c.leaderName || '',
+          c.fixedMembers ?? 0,
+          s.latestPresent !== null ? s.latestPresent : '—',
+          s.alerts.map((a) => a.label).join(' | ') || 'Nenhum',
+        ];
+      }),
+      [],
+      ['SOLICITAÇÕES DE MEMBRESIA'],
+      ['Nome', 'Telefone', 'Motivo', 'Célula / Bairro', 'Data', 'Status'],
+      ...appState.membershipRequests.map((r) => [
+        r.fullName,
+        r.phone,
+        r.reason || '',
+        r.cellInterest || r.originChurch || '',
+        formatDateBR(r.createdAt),
+        r.status,
+      ]),
+    ];
+
+    if (isSystem) {
+      rows.push(
+        [],
+        ['RESUMO DE PERFIS DE ACESSO'],
+        ['Papel Base', 'Quantidade', 'Ativos'],
+        ...ROLES.map((role) => {
+          const list = (appState.emailPermissions || []).filter(
+            (p) => normalizeRoleId(p.baseRole) === role.id
+          );
+          return [role.label, list.length, list.filter((p) => p.ativo !== false).length];
+        })
+      );
+    }
+
+    triggerCsvDownload(
+      isSystem ? `ibve-metricas-sistema-${stamp}.csv` : `ibve-consolidado-pastoral-${stamp}.csv`,
+      rows
+    );
+    showToast(
+      isSystem ? 'Métricas consolidadas do sistema exportadas em CSV.' : 'Visão consolidada exportada em CSV.',
+      'success'
+    );
+    return;
+  }
+
+  showToast('Sem permissão para exportar este recorte.', 'error');
 }
 
 function getLockedSector() {
@@ -738,10 +1021,37 @@ function renderMembershipQueue(canDecide = true) {
     recusada: appState.membershipRequests.filter((r) => r.status === 'recusada').length,
   };
 
-  const filtered =
+  const query = String(ui.membershipSearch || '').trim().toLowerCase();
+  const baseFiltered =
     ui.membershipFilter === 'todas'
       ? appState.membershipRequests
       : appState.membershipRequests.filter((r) => r.status === ui.membershipFilter);
+
+  const searched = query
+    ? baseFiltered.filter((r) => {
+        const hay = [
+          r.fullName,
+          r.phone,
+          r.cellInterest,
+          r.originChurch,
+          r.notes,
+          r.neighborhood,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(query);
+      })
+    : baseFiltered;
+
+  const filtered = [...searched].sort((a, b) => {
+    if (ui.membershipSort === 'az') {
+      return String(a.fullName || '').localeCompare(String(b.fullName || ''), 'pt-BR', {
+        sensitivity: 'base',
+      });
+    }
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+  });
 
   const statusLabel = {
     pendente: 'Pendente',
@@ -751,86 +1061,148 @@ function renderMembershipQueue(canDecide = true) {
 
   return `
     <div class="page-header">
-      <h1 class="page-title">Membresia</h1>
-    </div>
-
-    <div class="filter-bar">
-      <div class="segmented" role="tablist" aria-label="Filtrar solicitações de membresia">
-        <button type="button" class="seg-btn ${ui.membershipFilter === 'pendente' ? 'is-active' : ''}" data-action="filter-membership" data-value="pendente">
-          Pendentes (${counts.pendente})
-        </button>
-        <button type="button" class="seg-btn ${ui.membershipFilter === 'aprovada' ? 'is-active' : ''}" data-action="filter-membership" data-value="aprovada">
-          Aprovadas (${counts.aprovada})
-        </button>
-        <button type="button" class="seg-btn ${ui.membershipFilter === 'recusada' ? 'is-active' : ''}" data-action="filter-membership" data-value="recusada">
-          Recusadas (${counts.recusada})
-        </button>
-        <button type="button" class="seg-btn ${ui.membershipFilter === 'todas' ? 'is-active' : ''}" data-action="filter-membership" data-value="todas">
-          Todas (${counts.todas})
-        </button>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+        <h1 class="page-title">Membresia</h1>
+        ${renderDownloadMetricsButton()}
       </div>
     </div>
 
-    <section class="card">
-      ${
-        filtered.length > 0
-          ? `
-        <div class="item-list">
-          ${filtered
-            .map(
-              (req) => `
-            <div class="item-row">
-              <div class="row-between">
-                <div>
-                  <strong style="font-size:15px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
-                  <div class="meta-inline">
-                    <span>${escapeHtml(req.reason)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>Enviada em ${escapeHtml(formatDateBR(req.createdAt))}</span>
-                  </div>
-                </div>
-                <span class="status-text status-${escapeHtml(req.status)}">${escapeHtml(statusLabel[req.status] || req.status)}</span>
-              </div>
+    <div class="stats-grid stats-grid-4">
+      <div class="stat-card">
+        <span class="stat-label">Total de registros</span>
+        <span class="stat-value">${counts.todas}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Pendentes</span>
+        <span class="stat-value">${counts.pendente}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Aprovadas</span>
+        <span class="stat-value stat-green">${counts.aprovada}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Recusadas</span>
+        <span class="stat-value stat-danger">${counts.recusada}</span>
+      </div>
+    </div>
 
-              <div class="stack-sm" style="gap:3px; font-size:13px; color:var(--text-secondary);">
-                <div>Contato: ${escapeHtml(req.phone)}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>
-                ${req.originChurch ? `<div>Igreja de origem: <strong style="font-weight:500; color:var(--text-primary);">${escapeHtml(req.originChurch)}</strong></div>` : ''}
-                ${req.cellInterest ? `<div>Célula de interesse: ${escapeHtml(req.cellInterest)}</div>` : ''}
-                ${req.notes ? `<div>Observações: ${escapeHtml(req.notes)}</div>` : ''}
-                ${req.decisionNote ? `<div style="color:var(--text-primary);">Parecer: ${escapeHtml(req.decisionNote)}</div>` : ''}
-              </div>
-
-              ${
-                canDecide
-                  ? `
-                <div class="row-wrap" style="padding-top:4px;">
-                  ${
-                    req.status !== 'aprovada'
-                      ? `<button type="button" class="btn btn-green btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="aprovada">
-                          ${icon('check', 14)}
-                          <span>Aprovar</span>
-                        </button>`
-                      : ''
-                  }
-                  ${
-                    req.status !== 'recusada'
-                      ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
-                          ${icon('x', 14)}
-                          <span>Recusar</span>
-                        </button>`
-                      : ''
-                  }
-                </div>
-              `
-                  : ''
-              }
-            </div>
-          `
-            )
-            .join('')}
+    <section class="card stack-md">
+      <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+        <div class="meta-inline">
+          <span>${ui.membershipListOpen ? `${filtered.length} registro(s) exibido(s)` : 'Lista recolhida'}</span>
         </div>
+        <button type="button" class="btn ${ui.membershipListOpen ? 'btn-outline' : 'btn-primary'} btn-sm" data-action="toggle-membership-list">
+          ${icon(ui.membershipListOpen ? 'chevronDown' : 'users', 15)}
+          <span>${ui.membershipListOpen ? 'Recolher lista' : 'Mostrar lista completa'}</span>
+        </button>
+      </div>
+
+      ${
+        ui.membershipListOpen
+          ? `
+        <div class="stack-sm" style="padding-top:10px; border-top:1px solid var(--border-hairline);">
+          <div class="filter-bar">
+            <div class="search-wrap">
+              <span class="search-icon">${icon('search', 16)}</span>
+              <input
+                type="search"
+                class="input"
+                id="membership-search-input"
+                placeholder="Buscar por nome, telefone ou bairro"
+                value="${escapeHtml(ui.membershipSearch || '')}"
+                aria-label="Buscar membro por nome, telefone ou bairro"
+              />
+            </div>
+            <div class="segmented" role="tablist" aria-label="Ordenar lista de membros">
+              <button type="button" class="seg-btn ${ui.membershipSort === 'az' ? 'is-active' : ''}" data-action="sort-membership" data-value="az">
+                A-Z
+              </button>
+              <button type="button" class="seg-btn ${ui.membershipSort !== 'az' ? 'is-active' : ''}" data-action="sort-membership" data-value="recentes">
+                Mais recentes
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="segmented" role="tablist" aria-label="Filtrar solicitações de membresia">
+              <button type="button" class="seg-btn ${ui.membershipFilter === 'pendente' ? 'is-active' : ''}" data-action="filter-membership" data-value="pendente">
+                Pendentes (${counts.pendente})
+              </button>
+              <button type="button" class="seg-btn ${ui.membershipFilter === 'aprovada' ? 'is-active' : ''}" data-action="filter-membership" data-value="aprovada">
+                Aprovadas (${counts.aprovada})
+              </button>
+              <button type="button" class="seg-btn ${ui.membershipFilter === 'recusada' ? 'is-active' : ''}" data-action="filter-membership" data-value="recusada">
+                Recusadas (${counts.recusada})
+              </button>
+              <button type="button" class="seg-btn ${ui.membershipFilter === 'todas' ? 'is-active' : ''}" data-action="filter-membership" data-value="todas">
+                Todas (${counts.todas})
+              </button>
+            </div>
+          </div>
+        </div>
+
+        ${
+          filtered.length > 0
+            ? `
+          <div class="item-list">
+            ${filtered
+              .map(
+                (req) => `
+              <div class="item-row">
+                <div class="row-between">
+                  <div>
+                    <strong style="font-size:15px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
+                    <div class="meta-inline">
+                      <span>${escapeHtml(req.reason)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Enviada em ${escapeHtml(formatDateBR(req.createdAt))}</span>
+                    </div>
+                  </div>
+                  <span class="status-text status-${escapeHtml(req.status)}">${escapeHtml(statusLabel[req.status] || req.status)}</span>
+                </div>
+
+                <div class="stack-sm" style="gap:3px; font-size:13px; color:var(--text-secondary);">
+                  <div>Contato: ${escapeHtml(req.phone)}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>
+                  ${req.originChurch ? `<div>Igreja de origem: <strong style="font-weight:500; color:var(--text-primary);">${escapeHtml(req.originChurch)}</strong></div>` : ''}
+                  ${req.cellInterest ? `<div>Célula de interesse: ${escapeHtml(req.cellInterest)}</div>` : ''}
+                  ${req.notes ? `<div>Observações: ${escapeHtml(req.notes)}</div>` : ''}
+                  ${req.decisionNote ? `<div style="color:var(--text-primary);">Parecer: ${escapeHtml(req.decisionNote)}</div>` : ''}
+                </div>
+
+                ${
+                  canDecide
+                    ? `
+                  <div class="row-wrap" style="padding-top:4px;">
+                    ${
+                      req.status !== 'aprovada'
+                        ? `<button type="button" class="btn btn-green btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="aprovada">
+                            ${icon('check', 14)}
+                            <span>Aprovar</span>
+                          </button>`
+                        : ''
+                    }
+                    ${
+                      req.status !== 'recusada'
+                        ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
+                            ${icon('x', 14)}
+                            <span>Recusar</span>
+                          </button>`
+                        : ''
+                    }
+                  </div>
+                `
+                    : ''
+                }
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        `
+            : `<div class="empty-state">${icon('clipboard', 24)}<span>Nenhum registro encontrado para esta busca.</span></div>`
+        }
       `
-          : `<div class="empty-state">${icon('clipboard', 24)}<span>Nenhuma solicitação neste filtro.</span></div>`
+          : ''
       }
     </section>
   `;
@@ -1055,7 +1427,10 @@ function renderFinanceView(canEdit = false) {
   if (ui.financeSubTab === 'simulador') {
     return `
       <div class="page-header">
-        <h1 class="page-title">Financeiro</h1>
+        <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+          <h1 class="page-title">Financeiro</h1>
+          ${renderDownloadMetricsButton('financeiro')}
+        </div>
       </div>
       ${subTabNav}
       ${renderFinanceSimulator(canEdit)}
@@ -1064,7 +1439,10 @@ function renderFinanceView(canEdit = false) {
 
   return `
     <div class="page-header">
-      <h1 class="page-title">Financeiro</h1>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+        <h1 class="page-title">Financeiro</h1>
+        ${renderDownloadMetricsButton('financeiro')}
+      </div>
     </div>
 
     ${subTabNav}
@@ -1693,16 +2071,19 @@ function renderLider() {
     <div class="page-header">
       <div class="page-header-row">
         <h1 class="page-title">Minha célula</h1>
-        <div class="field" style="min-width:220px;">
-          <label class="sr-only" for="leader-cell-select">Selecionar célula do líder</label>
-          <select class="select" id="leader-cell-select">
-            ${scopedCells
-              .map(
-                (c) =>
-                  `<option value="${escapeHtml(c.id)}" ${c.id === currentCell.id ? 'selected' : ''}>${escapeHtml(c.name)} — Setor ${escapeHtml(c.sector)}</option>`
-              )
-              .join('')}
-          </select>
+        <div class="row-wrap" style="gap:8px; align-items:center;">
+          <div class="field" style="min-width:220px;">
+            <label class="sr-only" for="leader-cell-select">Selecionar célula do líder</label>
+            <select class="select" id="leader-cell-select">
+              ${scopedCells
+                .map(
+                  (c) =>
+                    `<option value="${escapeHtml(c.id)}" ${c.id === currentCell.id ? 'selected' : ''}>${escapeHtml(c.name)} — Setor ${escapeHtml(c.sector)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+          ${renderDownloadMetricsButton('lider')}
         </div>
       </div>
     </div>
@@ -1855,7 +2236,10 @@ function renderSupervisor() {
   if (ui.tab === 'alertas') {
     return `
       <div class="page-header">
-        <h1 class="page-title">Alertas</h1>
+        <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+          <h1 class="page-title">Alertas</h1>
+          ${renderDownloadMetricsButton('supervisor')}
+        </div>
       </div>
       <section class="card">${sectorFilterBar}</section>
       <section class="card stack-sm">
@@ -1894,7 +2278,10 @@ function renderSupervisor() {
 
   return `
     <div class="page-header">
-      <h1 class="page-title">Setores</h1>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+        <h1 class="page-title">Setores</h1>
+        ${renderDownloadMetricsButton('supervisor')}
+      </div>
     </div>
 
     <section class="card">${sectorFilterBar}</section>
@@ -1991,7 +2378,10 @@ function renderAdminConfig() {
 
   return `
     <div class="page-header">
-      <h1 class="page-title">Configurações</h1>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px;">
+        <h1 class="page-title">Configurações</h1>
+        ${renderDownloadMetricsButton('sistema', 'Baixar métricas')}
+      </div>
     </div>
 
     <!-- Logo Oficial -->
@@ -2456,14 +2846,17 @@ function renderPastor() {
     <div class="page-header">
       <div class="row-between" style="flex-wrap:wrap; gap:10px;">
         <h1 class="page-title">Visão geral</h1>
-        ${
-          canManageLeadership()
-            ? `<button type="button" class="btn btn-outline btn-sm" data-action="go-tab" data-tab="lideranca">
-                ${icon('users', 14)}
-                <span>Gerenciar líderes e supervisores</span>
-              </button>`
-            : ''
-        }
+        <div class="row-wrap" style="gap:8px; align-items:center;">
+          ${renderDownloadMetricsButton('pastor')}
+          ${
+            canManageLeadership()
+              ? `<button type="button" class="btn btn-outline btn-sm" data-action="go-tab" data-tab="lideranca">
+                  ${icon('users', 14)}
+                  <span>Gerenciar líderes e supervisores</span>
+                </button>`
+              : ''
+          }
+        </div>
       </div>
     </div>
 
@@ -3342,6 +3735,23 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'download-metrics-csv') {
+    exportMetricsCsv(target.dataset.scope || '');
+    return;
+  }
+
+  if (action === 'toggle-membership-list') {
+    ui.membershipListOpen = !ui.membershipListOpen;
+    renderApp();
+    return;
+  }
+
+  if (action === 'sort-membership') {
+    ui.membershipSort = target.dataset.value === 'az' ? 'az' : 'recentes';
+    renderApp();
+    return;
+  }
+
   if (action === 'filter-membership') {
     ui.membershipFilter = target.dataset.value;
     renderApp();
@@ -3975,6 +4385,22 @@ function handleInput(event) {
     const end = el.selectionEnd;
     renderApp();
     const nextInput = document.getElementById('cell-search-input');
+    if (nextInput) {
+      nextInput.focus();
+      try {
+        nextInput.setSelectionRange(start, end);
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  if (el.id === 'membership-search-input') {
+    ui.membershipSearch = el.value;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    renderApp();
+    const nextInput = document.getElementById('membership-search-input');
     if (nextInput) {
       nextInput.focus();
       try {
