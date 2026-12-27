@@ -122,8 +122,54 @@ function enqueueOfflineWrite(meta) {
   writeOfflineQueue(next);
 }
 
-function executeQueuedOperation(client, item) {
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value) {
+  return UUID_REGEX.test(String(value || '').trim());
+}
+
+async function executeQueuedOperation(client, item) {
   const ref = client.from(item.table);
+
+  if (item.table === 'roteiros_celulas') {
+    const cleanPayload =
+      item.payload && typeof item.payload === 'object' ? { ...item.payload } : null;
+    if (cleanPayload && 'id' in cleanPayload && !isUuid(cleanPayload.id)) {
+      delete cleanPayload.id;
+    }
+
+    if (item.action === 'upsert' || item.action === 'insert') {
+      if (!cleanPayload) {
+        return { error: { message: 'Payload inválido na fila de roteiros_celulas.' } };
+      }
+      if (isUuid(cleanPayload.id)) {
+        return ref.upsert(cleanPayload);
+      }
+      const sp = cleanPayload.storage_path;
+      if (sp) {
+        const lookup = await ref.select('id').eq('storage_path', sp).limit(1);
+        if (lookup?.error) return lookup;
+        const existingId = lookup?.data?.[0]?.id;
+        if (isUuid(existingId)) {
+          return ref.update(cleanPayload).eq('id', existingId);
+        }
+      }
+      return ref.insert(cleanPayload);
+    }
+
+    const matchCol = item.matchColumn;
+    const matchVal = item.matchValue;
+    if (matchCol === 'id' && !isUuid(matchVal)) {
+      return { data: null, error: null };
+    }
+    if (item.action === 'update') {
+      return ref.update(cleanPayload).eq(matchCol, matchVal);
+    }
+    if (item.action === 'delete') {
+      return ref.delete().eq(matchCol, matchVal);
+    }
+  }
+
   if (item.action === 'upsert') {
     return item.options ? ref.upsert(item.payload, item.options) : ref.upsert(item.payload);
   }
@@ -1318,18 +1364,86 @@ export async function upsertRoteiroCelula(guide, activeBaseRole) {
   if (!['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
     return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem salvar roteiros.' };
   }
+  const hasUuidId = isUuid(guide.id);
+  const storagePath = String(guide.storagePath || '').trim();
   const payload = {
-    id: guide.id,
+    ...(hasUuidId ? { id: String(guide.id).trim() } : {}),
     titulo: guide.title,
     semana_referencia: guide.weekDate,
-    storage_path: guide.storagePath,
+    storage_path: storagePath,
     setor_alvo: SECTORS.includes(guide.targetSector) ? guide.targetSector : null,
   };
-  return safeWrite(
-    'roteiros_celulas',
-    (client) => client.from('roteiros_celulas').upsert(payload),
-    { table: 'roteiros_celulas', action: 'upsert', payload, key: guide.id }
-  );
+  const queueKey = hasUuidId ? payload.id : storagePath || guide.title;
+
+  const client = await getSupabaseClient();
+  if (!client) {
+    enqueueOfflineWrite({ table: 'roteiros_celulas', action: 'upsert', payload, key: queueKey });
+    return { ok: false, offline: true, queued: true, error: 'Offline.' };
+  }
+
+  try {
+    let queryResult;
+    if (hasUuidId) {
+      queryResult = await client
+        .from('roteiros_celulas')
+        .upsert(payload)
+        .select('*')
+        .maybeSingle();
+    } else {
+      let existingId = null;
+      if (storagePath) {
+        const lookup = await client
+          .from('roteiros_celulas')
+          .select('id')
+          .eq('storage_path', storagePath)
+          .limit(1);
+        if (lookup?.error) {
+          queryResult = lookup;
+        } else if (isUuid(lookup?.data?.[0]?.id)) {
+          existingId = lookup.data[0].id;
+        }
+      }
+      if (!queryResult) {
+        queryResult = existingId
+          ? await client
+              .from('roteiros_celulas')
+              .update(payload)
+              .eq('id', existingId)
+              .select('*')
+              .maybeSingle()
+          : await client
+              .from('roteiros_celulas')
+              .insert(payload)
+              .select('*')
+              .maybeSingle();
+      }
+    }
+
+    if (queryResult?.error) {
+      const offline = isNetworkError(queryResult.error.message);
+      if (offline) {
+        enqueueOfflineWrite({ table: 'roteiros_celulas', action: 'upsert', payload, key: queueKey });
+      }
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: queryResult.error.message };
+      return { ok: false, offline, queued: offline, error: queryResult.error.message };
+    }
+
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    return { ok: true, offline: false, row: queryResult?.data || null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro ao salvar roteiro.';
+    const offline = isNetworkError(msg);
+    if (offline) {
+      enqueueOfflineWrite({ table: 'roteiros_celulas', action: 'upsert', payload, key: queueKey });
+    }
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, queued: offline, error: msg };
+  }
 }
 
 /**
@@ -1342,18 +1456,30 @@ export async function deleteRoteiroCelula(id, storagePath, activeBaseRole) {
   if (!['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
     return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem excluir roteiros.' };
   }
+  const cleanId = String(id || '').trim();
+  const cleanPath = String(storagePath || '').trim();
+  const hasUuidId = isUuid(cleanId);
+
   const client = await getSupabaseClient();
-  if (client && storagePath) {
+  if (client && cleanPath) {
     try {
-      await client.storage.from(STORAGE_BUCKETS.CELL_GUIDES_PRIVATE).remove([storagePath]);
+      await client.storage.from(STORAGE_BUCKETS.CELL_GUIDES_PRIVATE).remove([cleanPath]);
     } catch {
       // Remoção do arquivo no bucket é best-effort caso RLS impeça ou esteja offline.
     }
   }
+
+  if (!hasUuidId && !cleanPath) {
+    return { ok: true, localOnly: true };
+  }
+
+  const matchColumn = hasUuidId ? 'id' : 'storage_path';
+  const matchValue = hasUuidId ? cleanId : cleanPath;
+
   return safeWrite(
     'roteiros_celulas',
-    (c) => c.from('roteiros_celulas').delete().eq('id', id),
-    { table: 'roteiros_celulas', action: 'delete', keyColumn: 'id', key: id }
+    (c) => c.from('roteiros_celulas').delete().eq(matchColumn, matchValue),
+    { table: 'roteiros_celulas', action: 'delete', matchColumn, matchValue, key: matchValue }
   );
 }
 

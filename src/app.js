@@ -7306,7 +7306,22 @@ async function handleSubmit(event) {
       cellGuides: [newGuide, ...(appState.cellGuides || [])],
     });
     if (ui.authUser) {
-      notifyRemoteResult(await upsertRoteiroCelula(newGuide, baseRole));
+      const saveRes = await upsertRoteiroCelula(newGuide, baseRole);
+      notifyRemoteResult(saveRes);
+      if (saveRes?.ok && saveRes.row?.id && saveRes.row.id !== newGuide.id) {
+        const syncedGuide = {
+          ...newGuide,
+          id: String(saveRes.row.id),
+          storagePath: saveRes.row.storage_path || newGuide.storagePath,
+          createdAt: saveRes.row.created_at || newGuide.createdAt,
+        };
+        persist({
+          ...appState,
+          cellGuides: (appState.cellGuides || []).map((g) =>
+            g.id === newGuide.id ? syncedGuide : g
+          ),
+        });
+      }
     }
     closeModal();
     showToast('Roteiro da semana publicado.', 'success');
