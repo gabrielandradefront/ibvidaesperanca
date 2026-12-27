@@ -180,7 +180,7 @@ function createSeedState() {
       { id: 'perm_sup', email: 'supervisor@ibve.org.br', baseRole: 'supervisor', sector: 'Azul', ativo: true },
       { id: 'perm_sup_verde', email: 'supervisor.verde@ibve.org.br', baseRole: 'supervisor', sector: 'Verde', ativo: true },
       { id: 'perm_sup_verm', email: 'supervisor.vermelho@ibve.org.br', baseRole: 'supervisor', sector: 'Vermelho', ativo: true },
-      { id: 'perm_lider', email: 'lider@ibve.org.br', baseRole: 'lider', sector: null, ativo: true },
+      { id: 'perm_lider', email: 'lider@ibve.org.br', baseRole: 'lider', sector: 'Azul', cellId: 'cel_01', ativo: true },
       { id: 'perm_vis', email: 'visitante@ibve.org.br', baseRole: 'visitante', sector: null, ativo: true },
     ],
     financeSources: [...DEFAULT_INCOME_SOURCES],
@@ -813,26 +813,32 @@ export function resolveBaseRoleForEmail(permissions, email) {
  * Para Supervisores, o setor (Azul, Verde ou Vermelho) é obrigatório e restringe toda a cascata.
  * @param {any[]} permissions
  * @param {string} email
- * @returns {{ baseRole: string, sector: string | null, ativo: boolean, isRestrictedSession: boolean }}
+ * @returns {{ baseRole: string, sector: string | null, cellId: string | null, ativo: boolean, isRestrictedSession: boolean }}
  */
 export function resolveScopeForEmail(permissions, email) {
   const clean = String(email || '').trim().toLowerCase();
   if (!clean) {
-    return { baseRole: 'desenvolvedor', sector: null, ativo: true, isRestrictedSession: false };
+    return { baseRole: 'desenvolvedor', sector: null, cellId: null, ativo: true, isRestrictedSession: false };
   }
   const found = (permissions || []).find((p) => String(p.email || '').trim().toLowerCase() === clean);
   if (!found || found.ativo === false) {
-    return { baseRole: 'visitante', sector: null, ativo: found ? false : true, isRestrictedSession: true };
+    return { baseRole: 'visitante', sector: null, cellId: null, ativo: found ? false : true, isRestrictedSession: true };
   }
   const baseRole = normalizeRoleId(found.baseRole ?? found.role_base);
   const rawSector = found.sector ?? found.setor_designado;
+  const rawCellId = found.cellId ?? found.celula_designada_id ?? null;
   const sector =
     baseRole === 'supervisor'
       ? SECTORS.includes(rawSector)
         ? rawSector
         : SECTORS[0]
-      : null;
-  return { baseRole, sector, ativo: found.ativo !== false, isRestrictedSession: true };
+      : baseRole === 'lider'
+        ? SECTORS.includes(rawSector)
+          ? rawSector
+          : null
+        : null;
+  const cellId = baseRole === 'lider' && rawCellId ? String(rawCellId) : null;
+  return { baseRole, sector, cellId, ativo: found.ativo !== false, isRestrictedSession: true };
 }
 
 /**
@@ -932,16 +938,25 @@ export function normalizeState(raw) {
         ? raw.emailPermissions.map((p) => {
             const role = normalizeRoleId(p?.baseRole ?? p?.role_base);
             const rawSector = p?.sector ?? p?.setor_designado;
+            const rawCellId = p?.cellId ?? p?.celula_designada_id ?? null;
             const sector =
               role === 'supervisor'
                 ? SECTORS.includes(rawSector)
                   ? rawSector
                   : SECTORS[0]
-                : null;
+                : role === 'lider'
+                  ? SECTORS.includes(rawSector)
+                    ? rawSector
+                    : null
+                  : null;
+            const cellId = role === 'lider' && rawCellId ? String(rawCellId) : null;
             return {
               ...p,
               baseRole: role,
               sector,
+              setor_designado: sector,
+              cellId,
+              celula_designada_id: cellId,
               ativo: p?.ativo !== false,
             };
           })

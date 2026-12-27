@@ -332,12 +332,18 @@ function mapPerfilRow(row) {
   if (!row) return null;
   const baseRole = normalizeRoleId(row.role_base ?? row.baseRole ?? row.role);
   const rawSector = row.setor_designado ?? row.sector ?? null;
+  const rawCellId = row.celula_designada_id ?? row.cellId ?? row.cell_id ?? null;
   const sector =
     baseRole === 'supervisor'
       ? SECTORS.includes(rawSector)
         ? rawSector
         : SECTORS[0]
-      : null;
+      : baseRole === 'lider'
+        ? SECTORS.includes(rawSector)
+          ? rawSector
+          : null
+        : null;
+  const cellId = baseRole === 'lider' && rawCellId ? String(rawCellId) : null;
   return {
     id: row.id ?? row.user_id ?? row.email,
     user_id: row.user_id ?? null,
@@ -346,6 +352,8 @@ function mapPerfilRow(row) {
     baseRole,
     setor_designado: sector,
     sector,
+    celula_designada_id: cellId,
+    cellId,
     ativo: row.ativo !== false,
     nome: row.nome ?? row.full_name ?? '',
   };
@@ -454,6 +462,7 @@ export async function signInWithSupabase(email, password) {
         email: cleanEmail,
         role_base: profile.role_base,
         setor_designado: profile.setor_designado,
+        celula_designada_id: profile.celula_designada_id ?? null,
         ativo: profile.ativo,
       },
     };
@@ -529,6 +538,7 @@ export async function getCurrentSupabaseSession() {
         email: String(authUser.email || profileRes.profile.email).toLowerCase(),
         role_base: profileRes.profile.role_base,
         setor_designado: profileRes.profile.setor_designado,
+        celula_designada_id: profileRes.profile.celula_designada_id ?? null,
         ativo: profileRes.profile.ativo,
       },
     };
@@ -727,10 +737,13 @@ export async function loadRemoteSnapshot(scope = {}) {
     patch.inspireSchoolYoutubeUrl = cfgRows[0].inspire_youtube_url ?? '';
   }
 
-  // celulas (filtradas por setor_designado quando supervisor)
+  // celulas (filtradas por setor_designado quando supervisor ou setor/celula quando lider)
   let celulasQuery = client.from('celulas').select('*');
   if (sector) {
     celulasQuery = celulasQuery.eq('setor', sector);
+  }
+  if (scope?.baseRole === 'lider' && scope?.cellId) {
+    celulasQuery = celulasQuery.eq('id', scope.cellId);
   }
   const celulas = await safeQuery('celulas', celulasQuery, mapCelulaFromRemote);
   if (celulas) patch.cells = celulas;
@@ -739,8 +752,8 @@ export async function loadRemoteSnapshot(scope = {}) {
   const atividades = await safeQuery('atividades', client.from('atividades').select('*'), mapAtividadeFromRemote);
   if (atividades) patch.activities = atividades;
 
-  // inspire_school_aulas (somente a partir de lider via cascata)
-  if (level >= getRoleLevel('lider')) {
+  // inspire_school_aulas (liberado a partir de membro via cascata)
+  if (level >= getRoleLevel('membro')) {
     const aulas = await safeQuery(
       'inspire_school_aulas',
       client.from('inspire_school_aulas').select('*'),
@@ -817,15 +830,25 @@ export async function loadRemoteSnapshot(scope = {}) {
 
 export async function upsertPerfilAcesso(perfil) {
   const role_base = normalizeRoleId(perfil.baseRole ?? perfil.role_base);
-  const rawSector = perfil.sector ?? perfil.setor_designado;
+  const rawSector = String(perfil.sector ?? perfil.setor_designado ?? '').trim();
+  const rawCellId = String(perfil.cellId ?? perfil.celula_designada_id ?? '').trim();
   if (role_base === 'supervisor' && !SECTORS.includes(rawSector)) {
     return { ok: false, error: 'Setor designado obrigatório para Supervisor (Azul, Verde ou Vermelho).' };
+  }
+  if (role_base === 'lider') {
+    if (!SECTORS.includes(rawSector)) {
+      return { ok: false, error: 'Setor designado obrigatório para Líder (Azul, Verde ou Vermelho).' };
+    }
+    if (!rawCellId) {
+      return { ok: false, error: 'Célula designada obrigatória para Líder.' };
+    }
   }
   const email = String(perfil.email || '').trim().toLowerCase();
   const payload = {
     email,
     role_base,
-    setor_designado: role_base === 'supervisor' ? rawSector : null,
+    setor_designado: role_base === 'supervisor' || role_base === 'lider' ? rawSector : null,
+    celula_designada_id: role_base === 'lider' ? rawCellId : null,
     ativo: perfil.ativo !== false,
   };
   if (perfil.id && UUID_RE.test(String(perfil.id))) {

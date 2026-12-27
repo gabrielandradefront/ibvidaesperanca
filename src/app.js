@@ -204,10 +204,29 @@ function getActiveScope() {
   if (ui.authUser) {
     const baseRole = normalizeRoleId(ui.authUser.role_base);
     const rawSector = ui.authUser.setor_designado;
-    const sector = baseRole === 'supervisor' && SECTORS.includes(rawSector) ? rawSector : null;
-    return { baseRole, sector, ativo: ui.authUser.ativo !== false, isRestrictedSession: true, isSupabaseAuth: true };
+    const rawCellId = ui.authUser.celula_designada_id ?? null;
+    const sector =
+      (baseRole === 'supervisor' || baseRole === 'lider') && SECTORS.includes(rawSector)
+        ? rawSector
+        : null;
+    const cellId = baseRole === 'lider' && rawCellId ? String(rawCellId) : null;
+    return {
+      baseRole,
+      sector,
+      cellId,
+      ativo: ui.authUser.ativo !== false,
+      isRestrictedSession: true,
+      isSupabaseAuth: true,
+    };
   }
-  return { baseRole: 'visitante', sector: null, ativo: true, isRestrictedSession: true, isSupabaseAuth: false };
+  return {
+    baseRole: 'visitante',
+    sector: null,
+    cellId: null,
+    ativo: true,
+    isRestrictedSession: true,
+    isSupabaseAuth: false,
+  };
 }
 
 function isDeveloper() {
@@ -441,11 +460,12 @@ function exportMetricsCsv(requestedScope = '') {
     const totalPresent = appState.cells.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0);
     const allAlerts = collectAllAlerts(appState.cells);
     const totals = computeFinanceTotals(appState.financeTransactions);
+    const unifiedMembers = getUnifiedMembershipRecords();
     const memCounts = {
-      total: appState.membershipRequests.length,
-      pendente: appState.membershipRequests.filter((r) => r.status === 'pendente').length,
-      aprovada: appState.membershipRequests.filter((r) => r.status === 'aprovada').length,
-      recusada: appState.membershipRequests.filter((r) => r.status === 'recusada').length,
+      total: unifiedMembers.length,
+      pendente: unifiedMembers.filter((r) => r.status === 'pendente').length,
+      aprovada: unifiedMembers.filter((r) => r.status === 'aprovada').length,
+      recusada: unifiedMembers.filter((r) => r.status === 'recusada').length,
     };
 
     const rows = [
@@ -489,11 +509,13 @@ function exportMetricsCsv(requestedScope = '') {
         ];
       }),
       [],
-      ['SOLICITAÇÕES DE MEMBRESIA'],
-      ['Nome', 'Telefone', 'Motivo', 'Célula / Bairro', 'Data', 'Status'],
-      ...appState.membershipRequests.map((r) => [
+      ['MEMBROS E SOLICITAÇÕES DE MEMBRESIA'],
+      ['Nome', 'E-mail', 'Função', 'Telefone', 'Motivo', 'Célula / Setor', 'Data', 'Status'],
+      ...unifiedMembers.map((r) => [
         r.fullName,
-        r.phone,
+        r.email || '',
+        r.roleLabel || 'Membro',
+        r.phone || '',
         r.reason || '',
         r.cellInterest || r.originChurch || '',
         formatDateBR(r.createdAt),
@@ -531,16 +553,48 @@ function exportMetricsCsv(requestedScope = '') {
 
 function getLockedSector() {
   const scope = getActiveScope();
-  return scope.baseRole === 'supervisor' && scope.sector ? scope.sector : null;
+  return (scope.baseRole === 'supervisor' || scope.baseRole === 'lider') && scope.sector
+    ? scope.sector
+    : null;
+}
+
+function getLockedCellId() {
+  const scope = getActiveScope();
+  return scope.baseRole === 'lider' && scope.cellId ? scope.cellId : null;
 }
 
 function getScopedCells() {
+  const scope = getActiveScope();
+  if (scope.baseRole === 'lider' && scope.cellId) {
+    return appState.cells.filter(
+      (c) => c.id === scope.cellId && (!scope.sector || c.sector === scope.sector)
+    );
+  }
   const lockedSector = getLockedSector();
   if (lockedSector) {
     return appState.cells.filter((c) => c.sector === lockedSector);
   }
   return appState.cells;
 }
+
+function buildCellOptionsForSector(sector, selectedCellId = '') {
+  if (!SECTORS.includes(sector)) {
+    return `<option value="">Escolha o setor primeiro</option>`;
+  }
+  const list = (appState.cells || []).filter((c) => c.sector === sector);
+  if (list.length === 0) {
+    return `<option value="">Nenhuma célula neste setor</option>`;
+  }
+  return [
+    `<option value="">Selecione a célula</option>`,
+    ...list.map(
+      (c) =>
+        `<option value="${escapeHtml(c.id)}" ${c.id === selectedCellId ? 'selected' : ''}>${escapeHtml(c.name)} (${escapeHtml(c.neighborhood || c.sector)})</option>`
+    ),
+  ].join('');
+}
+
+const pendingLeaderSectors = new Map();
 
 const DENSITY_BY_ROLE = {
   visitante: 'editorial',
@@ -1083,11 +1137,92 @@ function resolveMembershipSector(req) {
   return '';
 }
 
+const STAFF_ROLE_IDS = ['lider', 'supervisor', 'financeiro', 'pastor', 'desenvolvedor'];
+
+function formatNameFromEmail(email) {
+  const local = String(email || '').split('@')[0] || '';
+  if (!local) return 'Membro IBVE';
+  return local
+    .replace(/[._-]+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function getUnifiedMembershipRecords() {
+  const roleByEmail = new Map();
+  for (const perm of appState.emailPermissions || []) {
+    const emailKey = String(perm?.email || '').trim().toLowerCase();
+    const roleId = normalizeRoleId(perm?.baseRole ?? perm?.role_base);
+    if (!emailKey || !STAFF_ROLE_IDS.includes(roleId)) continue;
+    const roleObj = ROLES.find((r) => r.id === roleId);
+    const sectorVal = perm.sector ?? perm.setor_designado ?? null;
+    const cellIdVal = perm.cellId ?? perm.celula_designada_id ?? null;
+    const linkedCell = cellIdVal ? appState.cells.find((c) => c.id === cellIdVal) : null;
+    roleByEmail.set(emailKey, {
+      perm,
+      roleId,
+      roleLabel: roleObj?.shortLabel || roleObj?.label || roleId,
+      sector: sectorVal || linkedCell?.sector || '',
+      linkedCell,
+    });
+  }
+
+  const seenEmails = new Set();
+  const baseRecords = (appState.membershipRequests || []).map((req) => {
+    const emailKey = String(req?.email || '').trim().toLowerCase();
+    const staffInfo = emailKey ? roleByEmail.get(emailKey) : null;
+    if (emailKey) seenEmails.add(emailKey);
+    if (staffInfo) {
+      return {
+        ...req,
+        roleId: staffInfo.roleId,
+        roleLabel: staffInfo.roleLabel,
+        sector: req.sector || staffInfo.sector || '',
+      };
+    }
+    return req;
+  });
+
+  const derivedMembers = [];
+  for (const [emailKey, info] of roleByEmail.entries()) {
+    if (seenEmails.has(emailKey)) continue;
+    const { perm, roleId, roleLabel, sector, linkedCell } = info;
+    const fullName =
+      String(perm.nome || '').trim() ||
+      (roleId === 'lider' && linkedCell?.leaderName ? linkedCell.leaderName : '') ||
+      formatNameFromEmail(emailKey);
+    derivedMembers.push({
+      id: `perm_member_${perm.id || emailKey}`,
+      fullName,
+      phone: linkedCell?.leaderPhone || '',
+      email: perm.email,
+      reason: 'Membro com função',
+      originChurch: '',
+      cellInterest: linkedCell
+        ? `${linkedCell.name} (${linkedCell.sector})`
+        : sector
+          ? `Setor ${sector}`
+          : '',
+      sector,
+      notes: '',
+      status: 'aprovada',
+      createdAt: perm.createdAt || '2026-01-01',
+      decisionNote: '',
+      isFromProfile: true,
+      roleId,
+      roleLabel,
+    });
+  }
+
+  return [...baseRecords, ...derivedMembers];
+}
+
 function renderMembershipQueue(canDecide = true) {
   const lockedSector = getLockedSector();
+  const unifiedRecords = getUnifiedMembershipRecords();
   const baseSource = lockedSector
-    ? appState.membershipRequests.filter((r) => resolveMembershipSector(r) === lockedSector)
-    : appState.membershipRequests;
+    ? unifiedRecords.filter((r) => resolveMembershipSector(r) === lockedSector)
+    : unifiedRecords;
 
   const counts = {
     todas: baseSource.length,
@@ -1113,6 +1248,8 @@ function renderMembershipQueue(canDecide = true) {
     list = list.filter((r) => {
       const hay = [
         r.fullName,
+        r.email,
+        r.roleLabel,
         r.phone,
         r.cellInterest,
         r.originChurch,
@@ -1199,7 +1336,7 @@ function renderMembershipQueue(canDecide = true) {
     <section class="card stack-md">
       <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
         <div class="meta-inline">
-          <span>${ui.membershipListOpen ? `${filtered.length} registro(s) exibido(s)` : 'Lista recolhida'}</span>
+          <span>${ui.membershipListOpen ? `${filtered.length} registro(s) exibido(s)` : `${counts.todas} registro(s) · Lista recolhida`}</span>
         </div>
         <button type="button" class="btn ${ui.membershipListOpen ? 'btn-outline' : 'btn-primary'} btn-sm" data-action="toggle-membership-list">
           ${icon(ui.membershipListOpen ? 'chevronDown' : 'users', 15)}
@@ -1235,7 +1372,7 @@ function renderMembershipQueue(canDecide = true) {
               ${icon('sliders', 18)}
               ${
                 activeFilterCount > 0
-                  ? `<span class="filter-active-count" aria-label="${activeFilterCount} filtro(s) ativo(s)">${activeFilterCount}</span>`
+                  ? `<span class="filter-active-dot" role="img" aria-label="${activeFilterCount} filtro(s) ativo(s)"></span>`
                   : ''
               }
             </button>
@@ -1355,26 +1492,33 @@ function renderMembershipQueue(canDecide = true) {
               <div class="item-row">
                 <div class="row-between">
                   <div>
-                    <strong style="font-size:15px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
+                    <div class="row-wrap" style="gap:6px; align-items:center;">
+                      <strong style="font-size:15px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
+                      ${
+                        req.roleLabel
+                          ? `<span class="member-role-badge">${escapeHtml(req.roleLabel)}</span>`
+                          : ''
+                      }
+                    </div>
                     <div class="meta-inline">
                       <span>${escapeHtml(req.reason)}</span>
                       <span aria-hidden="true">·</span>
-                      <span>Enviada em ${escapeHtml(formatDateBR(req.createdAt))}</span>
+                      <span>${req.isFromProfile ? 'Vinculado ao perfil' : `Enviada em ${escapeHtml(formatDateBR(req.createdAt))}`}</span>
                     </div>
                   </div>
                   <span class="status-text status-${escapeHtml(req.status)}">${escapeHtml(statusLabel[req.status] || req.status)}</span>
                 </div>
 
                 <div class="stack-sm" style="gap:3px; font-size:13px; color:var(--text-secondary);">
-                  <div>Contato: ${escapeHtml(req.phone)}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>
+                  ${req.phone || req.email ? `<div>Contato: ${escapeHtml(req.phone || '—')}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>` : ''}
                   ${req.originChurch ? `<div>Igreja de origem: <strong style="font-weight:500; color:var(--text-primary);">${escapeHtml(req.originChurch)}</strong></div>` : ''}
-                  ${req.cellInterest ? `<div>Célula de interesse: ${escapeHtml(req.cellInterest)}</div>` : ''}
+                  ${req.cellInterest ? `<div>Célula / setor: ${escapeHtml(req.cellInterest)}</div>` : ''}
                   ${req.notes ? `<div>Observações: ${escapeHtml(req.notes)}</div>` : ''}
                   ${req.decisionNote ? `<div style="color:var(--text-primary);">Parecer: ${escapeHtml(req.decisionNote)}</div>` : ''}
                 </div>
 
                 ${
-                  canDecide
+                  canDecide && !req.isFromProfile
                     ? `
                   <div class="row-wrap" style="padding-top:4px;">
                     ${
@@ -1840,8 +1984,8 @@ function renderFinanceView(canEdit = false) {
           ${renderDownloadMetricsButton('financeiro')}
         </div>
       </div>
-      ${quickActionsBar}
       ${kpiStrip}
+      ${quickActionsBar}
       ${subTabNav}
       ${renderFinanceSimulator(canEdit)}
     `;
@@ -1855,9 +1999,9 @@ function renderFinanceView(canEdit = false) {
       </div>
     </div>
 
+    ${kpiStrip}
     ${quickActionsBar}
     ${periodBar}
-    ${kpiStrip}
     ${renderFinanceComparisonChart(allTxs, activePeriod)}
     ${subTabNav}
 
@@ -2028,7 +2172,7 @@ function renderFinanceView(canEdit = false) {
 /* -------------------------------------------------------------------------- */
 
 function renderInspireSchoolView() {
-  const unlocked = Boolean(ui.authUser) && getRoleLevel(ui.role) >= getRoleLevel('lider');
+  const unlocked = Boolean(ui.authUser) && getRoleLevel(ui.role) >= getRoleLevel('membro');
   const canEditLessons = isDeveloper();
   const rawYt = appState.inspireSchool?.youtubeUrl || '';
   const embedUrl = toYouTubeEmbedUrl(rawYt);
@@ -2402,7 +2546,7 @@ function renderVisitante() {
       ? 'celulas'
       : 'membresia';
 
-  const showMemberCard = isLoggedIn && ui.role === 'membro';
+  const showMemberCard = isLoggedIn && getRoleLevel(ui.role) >= getRoleLevel('membro');
 
   const memberHubCard = showMemberCard
     ? `
@@ -2492,6 +2636,28 @@ function renderVisitante() {
       </div>
     </section>
 
+    ${memberHubCard}
+
+    <nav class="hub-shortcut-grid editorial-enter" aria-label="Atalhos principais">
+      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="celulas">
+        ${icon('users', 22)}
+        <span>Células</span>
+      </button>
+      <button type="button" class="hub-shortcut-btn ${ui.role === 'visitante' ? 'is-nav-locked' : ''}" data-action="go-tab" data-tab="inspire-school">
+        ${ui.role === 'visitante' ? `<span class="hub-shortcut-lock" aria-hidden="true">${icon('lock', 13)}</span>` : ''}
+        ${icon('bookOpen', 22)}
+        <span>Inspire</span>
+      </button>
+      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="atividades">
+        ${icon('calendar', 22)}
+        <span>Agenda</span>
+      </button>
+      <button type="button" class="hub-shortcut-btn" data-action="open-pix-modal">
+        ${icon('wallet', 22)}
+        <span>Ofertar</span>
+      </button>
+    </nav>
+
     <section class="sermon-summary-card editorial-enter" aria-label="Resumo do culto">
       <div class="sermon-summary-main">
         <span class="sermon-summary-eyebrow">Resumo do culto</span>
@@ -2514,27 +2680,6 @@ function renderVisitante() {
             </button>`
       }
     </section>
-
-    ${memberHubCard}
-
-    <nav class="hub-shortcut-grid editorial-enter" aria-label="Atalhos principais">
-      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="celulas">
-        ${icon('users', 22)}
-        <span>Células</span>
-      </button>
-      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="inspire-school">
-        ${icon('bookOpen', 22)}
-        <span>Inspire</span>
-      </button>
-      <button type="button" class="hub-shortcut-btn" data-action="go-tab" data-tab="atividades">
-        ${icon('calendar', 22)}
-        <span>Agenda</span>
-      </button>
-      <button type="button" class="hub-shortcut-btn" data-action="open-pix-modal">
-        ${icon('wallet', 22)}
-        <span>Ofertar</span>
-      </button>
-    </nav>
 
     <section class="visit-info-card editorial-enter" aria-label="Culto de domingo e endereço">
       <div class="visit-info-main">
@@ -2611,6 +2756,9 @@ function renderLider() {
   const summary = getCellSummary(currentCell);
   const meetingsDesc = [...getSortedMeetings(currentCell)].reverse();
 
+  const lockedCellId = getLockedCellId();
+  const isCellLocked = Boolean(lockedCellId);
+
   return `
     <div class="page-header">
       <div class="page-header-row">
@@ -2618,7 +2766,7 @@ function renderLider() {
         <div class="row-wrap" style="gap:8px; align-items:center;">
           <div class="field" style="min-width:220px;">
             <label class="sr-only" for="leader-cell-select">Selecionar célula do líder</label>
-            <select class="select" id="leader-cell-select">
+            <select class="select" id="leader-cell-select" ${isCellLocked ? 'disabled' : ''}>
               ${scopedCells
                 .map(
                   (c) =>
@@ -3067,9 +3215,9 @@ function renderAdminConfig() {
       </summary>
       <div class="collapsible-body stack-md" style="padding-top:14px;">
         <p class="field-hint" style="margin:0;">
-          Cascata: <strong>visitante → lider → supervisor → financeiro → pastor → desenvolvedor</strong>. Para <strong>Supervisor</strong>, vincular o setor é obrigatório e restringe toda a cascata.
+          Cascata: <strong>visitante → membro → lider → supervisor → financeiro → pastor → desenvolvedor</strong>. Para <strong>Supervisor</strong>, o setor é obrigatório. Para <strong>Líder</strong>, selecione primeiro o <strong>Setor</strong> e depois a <strong>Célula</strong> correspondente.
         </p>
-        <form id="form-permission" class="form-grid form-grid-3">
+        <form id="form-permission" class="form-grid form-grid-2">
           <div class="field">
             <label class="label" for="perm-email">E-mail</label>
             <input class="input" id="perm-email" name="email" type="email" required placeholder="nome@ibve.org.br" />
@@ -3081,15 +3229,21 @@ function renderAdminConfig() {
             </select>
           </div>
           <div class="field" id="perm-sector-wrap" style="display:none;">
-            <label class="label" for="perm-sector">setor_designado</label>
+            <label class="label" for="perm-sector">Setor designado (setor_designado)</label>
             <select class="select" id="perm-sector" name="sector" disabled>
               <option value="">Selecione o setor</option>
               ${SECTORS.map((sec) => `<option value="${escapeHtml(sec)}">Setor ${escapeHtml(sec)}</option>`).join('')}
             </select>
           </div>
+          <div class="field" id="perm-cell-wrap" style="display:none;">
+            <label class="label" for="perm-cell">Célula designada (celula_designada_id)</label>
+            <select class="select" id="perm-cell" name="cellId" disabled>
+              <option value="">Escolha o setor primeiro</option>
+            </select>
+          </div>
           <div class="field field-full">
             <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:500;">
-              <input type="checkbox" name="ativo" checked style="width:16px; height:16px; accent-color:var(--accent-green);" />
+              <input type="checkbox" id="perm-ativo" name="ativo" checked style="width:16px; height:16px; accent-color:var(--accent-green);" />
               <span>Perfil ativo</span>
             </label>
           </div>
@@ -3107,7 +3261,8 @@ function renderAdminConfig() {
               <tr>
                 <th>E-mail</th>
                 <th>role_base</th>
-                <th>setor_designado</th>
+                <th>Setor</th>
+                <th>Célula</th>
                 <th>Status</th>
                 <th class="num">Ações</th>
               </tr>
@@ -3116,10 +3271,19 @@ function renderAdminConfig() {
               ${(appState.emailPermissions || [])
                 .map((perm) => {
                   const roleObj = ROLES.find((r) => r.id === perm.baseRole);
+                  const sectorVal = perm.sector ?? perm.setor_designado ?? null;
+                  const cellIdVal = perm.cellId ?? perm.celula_designada_id ?? null;
+                  const linkedCell = cellIdVal ? appState.cells.find((c) => c.id === cellIdVal) : null;
                   const sectorCell =
-                    perm.baseRole === 'supervisor' && perm.sector
-                      ? sectorBadge(perm.sector)
+                    (perm.baseRole === 'supervisor' || perm.baseRole === 'lider') && sectorVal
+                      ? sectorBadge(sectorVal)
                       : '<span style="color:var(--text-muted); font-size:12px;">—</span>';
+                  const cellDisplay =
+                    perm.baseRole === 'lider' && linkedCell
+                      ? `<span style="font-size:12px; font-weight:500;">${escapeHtml(linkedCell.name)}</span>`
+                      : perm.baseRole === 'lider' && cellIdVal
+                        ? `<span class="mono" style="font-size:11px; color:var(--text-muted);">${escapeHtml(cellIdVal)}</span>`
+                        : '<span style="color:var(--text-muted); font-size:12px;">—</span>';
                   const activeCell =
                     perm.ativo === false
                       ? '<span class="status-text status-recusada">Inativo</span>'
@@ -3129,9 +3293,14 @@ function renderAdminConfig() {
                       <td class="mono" style="font-size:12px;">${escapeHtml(perm.email)}</td>
                       <td>${escapeHtml(roleObj ? roleObj.label : perm.baseRole)}</td>
                       <td>${sectorCell}</td>
+                      <td>${cellDisplay}</td>
                       <td>${activeCell}</td>
                       <td class="num">
                         <div class="row-wrap" style="justify-content:flex-end; gap:6px;">
+                          <button type="button" class="btn btn-outline btn-sm" data-action="edit-permission" data-id="${escapeHtml(perm.id)}" aria-label="Editar perfil ${escapeHtml(perm.email)}">
+                            ${icon('edit', 13)}
+                            <span>Editar</span>
+                          </button>
                           ${
                             !ui.authUser
                               ? `<button type="button" class="btn btn-outline btn-sm" data-action="test-email" data-email="${escapeHtml(perm.email)}">
@@ -3439,6 +3608,109 @@ function renderLeadershipManagement() {
               </div>`
             : `<div class="empty-state">${icon('shield', 22)}<span>Nenhum supervisor cadastrado ainda.</span></div>`
         }
+      </div>
+    </details>
+
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('users', 16)} Líderes de célula (Setor → Célula)</span>
+          <span class="summary-sub">${(appState.emailPermissions || []).filter((p) => normalizeRoleId(p.baseRole) === 'lider').length} líder(es) vinculado(s)</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <p class="field-hint" style="margin:0;">
+          Para o papel <strong>Líder</strong>, selecione primeiro o <strong>Setor</strong> e em seguida a <strong>Célula</strong> pertencente a ele. Trocar o setor limpa automaticamente a célula selecionada.
+        </p>
+
+        <form id="form-leader-assignment" class="form-grid form-grid-2">
+          <div class="field">
+            <label class="label" for="leader-assign-email">E-mail do líder</label>
+            <input class="input" id="leader-assign-email" name="email" type="email" required placeholder="lider@ibve.org.br" />
+          </div>
+          <div class="field">
+            <label class="label" for="leader-assign-name">Nome do líder (opcional)</label>
+            <input class="input" id="leader-assign-name" name="leaderName" placeholder="Atualiza o nome exibido na célula" />
+          </div>
+          <div class="field">
+            <label class="label" for="leader-assign-sector">1. Setor designado</label>
+            <select class="select" id="leader-assign-sector" name="sector" required>
+              <option value="">Selecione o setor</option>
+              ${SECTORS.map((sec) => `<option value="${escapeHtml(sec)}">Setor ${escapeHtml(sec)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="leader-assign-cell">2. Célula designada</label>
+            <select class="select" id="leader-assign-cell" name="cellId" required disabled>
+              <option value="">Escolha o setor primeiro</option>
+            </select>
+          </div>
+          <div class="field field-full">
+            <button type="submit" class="btn btn-primary btn-sm" style="min-height:40px;">
+              ${icon('check', 15)}
+              <span>Salvar vínculo de líder</span>
+            </button>
+          </div>
+        </form>
+
+        ${(() => {
+          const leaders = (appState.emailPermissions || []).filter(
+            (p) => normalizeRoleId(p.baseRole) === 'lider'
+          );
+          if (leaders.length === 0) {
+            return `<div class="empty-state">${icon('users', 22)}<span>Nenhum líder cadastrado em perfis_acesso ainda.</span></div>`;
+          }
+          return `<div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>E-mail</th>
+                  <th>Setor</th>
+                  <th>Célula</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${leaders
+                  .map((ldr) => {
+                    const emailKey = String(ldr.email || '').toLowerCase();
+                    const draftSector = pendingLeaderSectors.get(emailKey);
+                    const activeSector = draftSector !== undefined ? draftSector : ldr.sector || ldr.setor_designado || '';
+                    const activeCellId = draftSector !== undefined ? '' : ldr.cellId || ldr.celula_designada_id || '';
+                    const needsCell = Boolean(draftSector !== undefined || (activeSector && !activeCellId));
+                    const activeLabel =
+                      ldr.ativo === false
+                        ? '<span class="status-text status-recusada">Inativo</span>'
+                        : needsCell
+                          ? '<span class="status-text status-pendente">Selecione célula</span>'
+                          : '<span class="status-text status-aprovada">Ativo</span>';
+                    return `
+                      <tr>
+                        <td class="mono" style="font-size:12px;">${escapeHtml(ldr.email)}</td>
+                        <td>
+                          <select class="select leadership-sector-select" data-action="change-leader-sector" data-email="${escapeHtml(ldr.email)}" aria-label="Setor do líder ${escapeHtml(ldr.email)}">
+                            <option value="">Setor...</option>
+                            ${SECTORS.map(
+                              (sec) =>
+                                `<option value="${escapeHtml(sec)}" ${activeSector === sec ? 'selected' : ''}>Setor ${escapeHtml(sec)}</option>`
+                            ).join('')}
+                          </select>
+                        </td>
+                        <td>
+                          <select class="select leadership-sector-select" data-action="change-leader-cell" data-email="${escapeHtml(ldr.email)}" data-sector="${escapeHtml(activeSector)}" ${SECTORS.includes(activeSector) ? '' : 'disabled'} aria-label="Célula do líder ${escapeHtml(ldr.email)}">
+                            ${buildCellOptionsForSector(activeSector, activeCellId)}
+                          </select>
+                        </td>
+                        <td>${activeLabel}</td>
+                      </tr>
+                    `;
+                  })
+                  .join('')}
+              </tbody>
+            </table>
+          </div>`;
+        })()}
       </div>
     </details>
 
@@ -3787,7 +4059,7 @@ function renderModal() {
                   class="chip-btn chip-btn-other ${m.customMode ? chipSelectedClass : ''}"
                   data-action="pick-fin-category"
                   data-value="__OUTRA__"
-                >+ Outra</button>
+                >Informar outra</button>
               </div>
               ${
                 m.customMode
@@ -4200,7 +4472,6 @@ function getRoleNavCount(tabId) {
 
 function renderMainContent() {
   if (ui.tab === 'inspire-school') {
-    if (!ui.authUser) return renderVisitante();
     return renderInspireSchoolView();
   }
   if (ui.role === 'visitante' || ui.role === 'membro') return renderVisitante();
@@ -4284,7 +4555,7 @@ function renderApp() {
   const scope = getActiveScope();
   const baseRole = scope.baseRole;
   const isGuest = !ui.authUser && ui.guestMode;
-  const lockedSector = scope.baseRole === 'supervisor' ? scope.sector : null;
+  const lockedSector = getLockedSector();
   const allowedRoles = isGuest ? [] : getAllowedRolesForBase(baseRole);
   if (!isGuest && !allowedRoles.some((r) => r.id === ui.role)) {
     ui.role = baseRole;
@@ -4295,14 +4566,13 @@ function renderApp() {
   if (lockedSector) {
     ui.supervisorSector = lockedSector;
     ui.cellSector = lockedSector;
-    const scoped = appState.cells.filter((c) => c.sector === lockedSector);
+    const scoped = getScopedCells();
     if (!scoped.some((c) => c.id === ui.leaderCellId)) {
       ui.leaderCellId = scoped[0]?.id || '';
     }
   }
 
-  const rawTabs = TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante;
-  const tabs = isGuest ? rawTabs.filter((t) => t.id !== 'inspire-school') : rawTabs;
+  const tabs = TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante;
   if (!tabs.some((t) => t.id === ui.tab)) {
     ui.tab = tabs[0].id;
   }
@@ -4360,13 +4630,20 @@ function renderApp() {
           ${tabs
             .map((t) => {
               const count = getRoleNavCount(t.id);
+              const isTabLocked = t.id === 'inspire-school' && ui.role === 'visitante';
               return `
-                <button type="button" class="sidebar-btn ${ui.tab === t.id ? 'is-active' : ''}" data-action="go-tab" data-tab="${escapeHtml(t.id)}">
+                <button type="button" class="sidebar-btn ${ui.tab === t.id ? 'is-active' : ''} ${isTabLocked ? 'is-nav-locked' : ''}" data-action="go-tab" data-tab="${escapeHtml(t.id)}">
                   <span class="sidebar-btn-main">
                     ${icon(t.icon, 17)}
                     <span>${escapeHtml(t.label)}</span>
                   </span>
-                  ${count ? `<span class="sidebar-count">${escapeHtml(count)}</span>` : ''}
+                  ${
+                    isTabLocked
+                      ? `<span class="nav-lock-icon" aria-label="Bloqueado para visitante">${icon('lock', 13)}</span>`
+                      : count
+                        ? `<span class="sidebar-count">${escapeHtml(count)}</span>`
+                        : ''
+                  }
                 </button>
               `;
             })
@@ -4444,14 +4721,15 @@ function renderApp() {
 
       <nav class="bottom-nav" aria-label="Navegação inferior">
         ${tabs
-          .map(
-            (t) => `
-          <button type="button" class="bottom-nav-btn ${ui.tab === t.id ? 'is-active' : ''}" data-action="go-tab" data-tab="${escapeHtml(t.id)}">
-            ${icon(t.icon, 19)}
+          .map((t) => {
+            const isTabLocked = t.id === 'inspire-school' && ui.role === 'visitante';
+            return `
+          <button type="button" class="bottom-nav-btn ${ui.tab === t.id ? 'is-active' : ''} ${isTabLocked ? 'is-nav-locked' : ''}" data-action="go-tab" data-tab="${escapeHtml(t.id)}">
+            ${icon(isTabLocked ? 'lock' : t.icon, 19)}
             <span>${escapeHtml(t.label)}</span>
           </button>
-        `
-          )
+        `;
+          })
           .join('')}
       </nav>
     </div>
@@ -4776,6 +5054,45 @@ async function handleClick(event) {
       showToast('Cenário removido.');
       renderApp();
     }
+    return;
+  }
+
+  if (action === 'edit-permission') {
+    if (!isDeveloper()) return;
+    const id = target.dataset.id;
+    const perm = (appState.emailPermissions || []).find((p) => p.id === id);
+    if (!perm) return;
+    const emailInput = document.getElementById('perm-email');
+    const roleSelect = document.getElementById('perm-role');
+    const sectorWrap = document.getElementById('perm-sector-wrap');
+    const sectorSelect = document.getElementById('perm-sector');
+    const cellWrap = document.getElementById('perm-cell-wrap');
+    const cellSelect = document.getElementById('perm-cell');
+    const ativoInput = document.getElementById('perm-ativo');
+    const roleVal = normalizeRoleId(perm.baseRole);
+    const sectorVal = perm.sector ?? perm.setor_designado ?? '';
+    const cellVal = perm.cellId ?? perm.celula_designada_id ?? '';
+    const needsSector = roleVal === 'supervisor' || roleVal === 'lider';
+    const needsCell = roleVal === 'lider';
+
+    if (emailInput instanceof HTMLInputElement) emailInput.value = perm.email || '';
+    if (roleSelect instanceof HTMLSelectElement) roleSelect.value = roleVal;
+    if (sectorWrap instanceof HTMLElement) sectorWrap.style.display = needsSector ? '' : 'none';
+    if (sectorSelect instanceof HTMLSelectElement) {
+      sectorSelect.disabled = !needsSector;
+      sectorSelect.required = needsSector;
+      sectorSelect.value = needsSector ? sectorVal : '';
+    }
+    if (cellWrap instanceof HTMLElement) cellWrap.style.display = needsCell ? '' : 'none';
+    if (cellSelect instanceof HTMLSelectElement) {
+      cellSelect.required = needsCell;
+      cellSelect.innerHTML = buildCellOptionsForSector(sectorVal, cellVal);
+      cellSelect.disabled = !(needsCell && SECTORS.includes(sectorVal));
+      if (!needsCell || !SECTORS.includes(sectorVal)) cellSelect.value = '';
+    }
+    if (ativoInput instanceof HTMLInputElement) ativoInput.checked = perm.ativo !== false;
+    emailInput?.focus();
+    emailInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
 
@@ -5144,14 +5461,54 @@ async function handleChange(event) {
   if (el.id === 'perm-role') {
     const sectorWrap = document.getElementById('perm-sector-wrap');
     const sectorSelect = document.getElementById('perm-sector');
+    const cellWrap = document.getElementById('perm-cell-wrap');
+    const cellSelect = document.getElementById('perm-cell');
     const isSup = el.value === 'supervisor';
+    const isLider = el.value === 'lider';
+    const needsSector = isSup || isLider;
     if (sectorWrap instanceof HTMLElement) {
-      sectorWrap.style.display = isSup ? '' : 'none';
+      sectorWrap.style.display = needsSector ? '' : 'none';
     }
     if (sectorSelect instanceof HTMLSelectElement) {
-      sectorSelect.disabled = !isSup;
-      sectorSelect.required = isSup;
-      if (!isSup) sectorSelect.value = '';
+      sectorSelect.disabled = !needsSector;
+      sectorSelect.required = needsSector;
+      if (!needsSector) sectorSelect.value = '';
+    }
+    if (cellWrap instanceof HTMLElement) {
+      cellWrap.style.display = isLider ? '' : 'none';
+    }
+    if (cellSelect instanceof HTMLSelectElement) {
+      cellSelect.required = isLider;
+      const chosenSector =
+        sectorSelect instanceof HTMLSelectElement ? sectorSelect.value : '';
+      cellSelect.innerHTML = buildCellOptionsForSector(chosenSector, '');
+      cellSelect.value = '';
+      cellSelect.disabled = !(isLider && SECTORS.includes(chosenSector));
+    }
+    return;
+  }
+
+  if (el.id === 'perm-sector') {
+    const roleSelect = document.getElementById('perm-role');
+    const cellSelect = document.getElementById('perm-cell');
+    const isLider = roleSelect instanceof HTMLSelectElement && roleSelect.value === 'lider';
+    const chosenSector = String(el.value || '');
+    if (cellSelect instanceof HTMLSelectElement) {
+      cellSelect.innerHTML = buildCellOptionsForSector(chosenSector, '');
+      cellSelect.value = '';
+      cellSelect.disabled = !(isLider && SECTORS.includes(chosenSector));
+      cellSelect.required = isLider;
+    }
+    return;
+  }
+
+  if (el.id === 'leader-assign-sector') {
+    const cellSelect = document.getElementById('leader-assign-cell');
+    const chosenSector = String(el.value || '');
+    if (cellSelect instanceof HTMLSelectElement) {
+      cellSelect.innerHTML = buildCellOptionsForSector(chosenSector, '');
+      cellSelect.value = '';
+      cellSelect.disabled = !SECTORS.includes(chosenSector);
     }
     return;
   }
@@ -5342,7 +5699,14 @@ async function handleChange(event) {
     let updatedProfile = null;
     const nextList = (appState.emailPermissions || []).map((p) => {
       if (String(p.email || '').toLowerCase() === email) {
-        updatedProfile = { ...p, baseRole: 'supervisor', sector };
+        updatedProfile = {
+          ...p,
+          baseRole: 'supervisor',
+          sector,
+          setor_designado: sector,
+          cellId: null,
+          celula_designada_id: null,
+        };
         return updatedProfile;
       }
       return p;
@@ -5352,6 +5716,65 @@ async function handleChange(event) {
       notifyRemoteResult(await upsertPerfilAcesso(updatedProfile));
     }
     showToast(`Setor de ${email} alterado para Setor ${sector}.`, 'success');
+    renderApp();
+    return;
+  }
+
+  if (el.dataset.action === 'change-leader-sector') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem alterar o setor do líder.', 'error');
+      return;
+    }
+    const email = String(el.dataset.email || '').trim().toLowerCase();
+    const sector = String(el.value || '').trim();
+    if (!email) return;
+    // Trocar setor sempre limpa a célula selecionada até escolher uma célula válida deste setor
+    pendingLeaderSectors.set(email, SECTORS.includes(sector) ? sector : '');
+    showToast(
+      SECTORS.includes(sector)
+        ? `Setor ${sector} selecionado. Agora escolha a célula correspondente para ${email}.`
+        : 'Selecione um setor válido e depois a célula do líder.',
+      'default'
+    );
+    renderApp();
+    return;
+  }
+
+  if (el.dataset.action === 'change-leader-cell') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem alterar a célula do líder.', 'error');
+      return;
+    }
+    const email = String(el.dataset.email || '').trim().toLowerCase();
+    const cellId = String(el.value || '').trim();
+    const sector = String(pendingLeaderSectors.get(email) ?? el.dataset.sector ?? '').trim();
+    if (!email || !SECTORS.includes(sector) || !cellId) return;
+    const cellObj = appState.cells.find((c) => c.id === cellId && c.sector === sector);
+    if (!cellObj) {
+      showToast('A célula selecionada não pertence ao setor escolhido.', 'error');
+      return;
+    }
+    let updatedProfile = null;
+    const nextList = (appState.emailPermissions || []).map((p) => {
+      if (String(p.email || '').toLowerCase() === email) {
+        updatedProfile = {
+          ...p,
+          baseRole: 'lider',
+          sector,
+          setor_designado: sector,
+          cellId,
+          celula_designada_id: cellId,
+        };
+        return updatedProfile;
+      }
+      return p;
+    });
+    pendingLeaderSectors.delete(email);
+    persist({ ...appState, emailPermissions: nextList });
+    if (ui.authUser && updatedProfile) {
+      notifyRemoteResult(await upsertPerfilAcesso(updatedProfile));
+    }
+    showToast(`Líder ${email} vinculado a ${cellObj.name} (Setor ${sector}).`, 'success');
     renderApp();
     return;
   }
@@ -5669,8 +6092,26 @@ async function handleSubmit(event) {
     const existingIdx = list.findIndex((p) => String(p.email || '').toLowerCase() === email);
     const perfil =
       existingIdx >= 0
-        ? { ...list[existingIdx], email, baseRole: 'supervisor', sector, ativo: true }
-        : { id: generateId('perm'), email, baseRole: 'supervisor', sector, ativo: true };
+        ? {
+            ...list[existingIdx],
+            email,
+            baseRole: 'supervisor',
+            sector,
+            setor_designado: sector,
+            cellId: null,
+            celula_designada_id: null,
+            ativo: true,
+          }
+        : {
+            id: generateId('perm'),
+            email,
+            baseRole: 'supervisor',
+            sector,
+            setor_designado: sector,
+            cellId: null,
+            celula_designada_id: null,
+            ativo: true,
+          };
     const nextList =
       existingIdx >= 0
         ? list.map((p, idx) => (idx === existingIdx ? perfil : p))
@@ -5678,6 +6119,78 @@ async function handleSubmit(event) {
     persist({ ...appState, emailPermissions: nextList });
     if (ui.authUser) notifyRemoteResult(await upsertPerfilAcesso(perfil));
     showToast(`Supervisor ${email} vinculado ao Setor ${sector}.`, 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-leader-assignment') {
+    event.preventDefault();
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem gerenciar líderes de célula.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const email = String(data.get('email') || '').trim().toLowerCase();
+    const leaderName = String(data.get('leaderName') || '').trim();
+    const sector = String(data.get('sector') || '').trim();
+    const cellId = String(data.get('cellId') || '').trim();
+    if (!email) return;
+    if (!SECTORS.includes(sector)) {
+      showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Líder.', 'error');
+      return;
+    }
+    const cellObj = appState.cells.find((c) => c.id === cellId && c.sector === sector);
+    if (!cellObj) {
+      showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
+      return;
+    }
+    const list = appState.emailPermissions || [];
+    const existingIdx = list.findIndex((p) => String(p.email || '').toLowerCase() === email);
+    const perfil =
+      existingIdx >= 0
+        ? {
+            ...list[existingIdx],
+            email,
+            baseRole: 'lider',
+            sector,
+            setor_designado: sector,
+            cellId,
+            celula_designada_id: cellId,
+            ativo: true,
+            ...(leaderName ? { nome: leaderName } : {}),
+          }
+        : {
+            id: generateId('perm'),
+            email,
+            baseRole: 'lider',
+            sector,
+            setor_designado: sector,
+            cellId,
+            celula_designada_id: cellId,
+            ativo: true,
+            ...(leaderName ? { nome: leaderName } : {}),
+          };
+    const nextList =
+      existingIdx >= 0
+        ? list.map((p, idx) => (idx === existingIdx ? perfil : p))
+        : [...list, perfil];
+    let updatedCell = null;
+    const nextCells = leaderName
+      ? appState.cells.map((c) => {
+          if (c.id === cellId) {
+            updatedCell = { ...c, leaderName };
+            return updatedCell;
+          }
+          return c;
+        })
+      : appState.cells;
+    pendingLeaderSectors.delete(email);
+    persist({ ...appState, emailPermissions: nextList, cells: nextCells });
+    if (ui.authUser) {
+      notifyRemoteResult(await upsertPerfilAcesso(perfil));
+      if (updatedCell) notifyRemoteResult(await upsertCelula(updatedCell));
+    }
+    showToast(`Líder ${email} vinculado a ${cellObj.name} (Setor ${sector}).`, 'success');
     renderApp();
     return;
   }
@@ -5776,29 +6289,63 @@ async function handleSubmit(event) {
     const email = String(data.get('email') || '').trim().toLowerCase();
     const baseRole = normalizeRoleId(String(data.get('baseRole') || 'visitante'));
     const rawSector = String(data.get('sector') || '').trim();
+    const rawCellId = String(data.get('cellId') || '').trim();
     const ativo = Boolean(data.get('ativo'));
     if (!email) return;
     if (baseRole === 'supervisor' && !SECTORS.includes(rawSector)) {
       showToast('Vincule o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
       return;
     }
-    const sector = baseRole === 'supervisor' ? rawSector : null;
+    if (baseRole === 'lider') {
+      if (!SECTORS.includes(rawSector)) {
+        showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Líder.', 'error');
+        return;
+      }
+      const validCell = appState.cells.find((c) => c.id === rawCellId && c.sector === rawSector);
+      if (!validCell) {
+        showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
+        return;
+      }
+    }
+    const sector = baseRole === 'supervisor' || baseRole === 'lider' ? rawSector : null;
+    const cellId = baseRole === 'lider' ? rawCellId : null;
     const list = appState.emailPermissions || [];
     const existingIdx = list.findIndex((p) => String(p.email || '').toLowerCase() === email);
     const perfil =
       existingIdx >= 0
-        ? { ...list[existingIdx], email, baseRole, sector, ativo }
-        : { id: generateId('perm'), email, baseRole, sector, ativo };
+        ? {
+            ...list[existingIdx],
+            email,
+            baseRole,
+            sector,
+            setor_designado: sector,
+            cellId,
+            celula_designada_id: cellId,
+            ativo,
+          }
+        : {
+            id: generateId('perm'),
+            email,
+            baseRole,
+            sector,
+            setor_designado: sector,
+            cellId,
+            celula_designada_id: cellId,
+            ativo,
+          };
     const nextList =
       existingIdx >= 0
         ? list.map((p, idx) => (idx === existingIdx ? perfil : p))
         : [...list, perfil];
     persist({ ...appState, emailPermissions: nextList });
     if (ui.authUser) notifyRemoteResult(await upsertPerfilAcesso(perfil));
+    const linkedCellName = cellId ? appState.cells.find((c) => c.id === cellId)?.name || cellId : '';
     showToast(
-      sector
-        ? `Perfil salvo para ${email} (Supervisor · Setor ${sector}).`
-        : 'Perfil salvo em perfis_acesso.',
+      baseRole === 'lider'
+        ? `Perfil salvo para ${email} (Líder · Setor ${sector} · ${linkedCellName}).`
+        : sector
+          ? `Perfil salvo para ${email} (Supervisor · Setor ${sector}).`
+          : 'Perfil salvo em perfis_acesso.',
       'success'
     );
     renderApp();
@@ -6031,12 +6578,17 @@ function applyAuthUser(user) {
     return;
   }
   const baseRole = normalizeRoleId(user.role_base);
-  const sector = baseRole === 'supervisor' && SECTORS.includes(user.setor_designado) ? user.setor_designado : null;
+  const sector =
+    (baseRole === 'supervisor' || baseRole === 'lider') && SECTORS.includes(user.setor_designado)
+      ? user.setor_designado
+      : null;
+  const cellId = baseRole === 'lider' && user.celula_designada_id ? String(user.celula_designada_id) : null;
   ui.authUser = {
     id: user.id,
     email: user.email,
     role_base: baseRole,
     setor_designado: sector,
+    celula_designada_id: cellId,
     ativo: user.ativo !== false,
   };
   ui.sessionEmail = user.email;
@@ -6045,7 +6597,9 @@ function applyAuthUser(user) {
     ui.supervisorSector = sector;
     ui.cellSector = sector;
     const scoped = appState.cells.filter((c) => c.sector === sector);
-    ui.leaderCellId = scoped[0]?.id || '';
+    ui.leaderCellId = cellId || scoped[0]?.id || '';
+  } else if (cellId) {
+    ui.leaderCellId = cellId;
   }
   syncBodyDensity(ui.role);
   ui.tab = (TABS_BY_ROLE[ui.role] || TABS_BY_ROLE.visitante)[0].id;
