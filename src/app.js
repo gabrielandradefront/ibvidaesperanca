@@ -35,7 +35,7 @@ import {
   formatDateBR,
   buildWhatsAppUrl,
 } from './core.js';
-import { icon, ibveEmblemSvg } from './icons.js';
+import { icon } from './icons.js';
 import {
   getSyncStatus,
   signInWithSupabase,
@@ -72,7 +72,7 @@ import {
   getOfflineQueueCount,
   flushOfflineQueue,
 } from './supabase-sync.js';
-import { normalizeReceiptToPdfBlob, downloadReceiptPdf } from './pdf-receipt.js';
+import { normalizeReceiptToPdfBlob, openPdfInNewTab } from './pdf-receipt.js';
 
 /* -------------------------------------------------------------------------- */
 /* Estado de UI (sessão local + Supabase Auth)                                */
@@ -752,11 +752,67 @@ function fallbackCopy(text, successMsg) {
   }
 }
 
-function getLogoMarkup(size = 26) {
-  if (appState.church.logoDataUrl) {
-    return `<img src="${escapeHtml(appState.church.logoDataUrl)}" alt="Logo oficial da ${escapeHtml(appState.church.name)}" />`;
+const OFFICIAL_IBVE_LOGO_URL = '/favicon-192x192.png';
+const LOADER_DURATION_MS = 1000;
+const LOADER_SAFETY_MS = 2200;
+let loaderBootStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+let loaderSafetyTimer = null;
+
+function getNowMs() {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function showLoadingOverlay() {
+  const overlay = document.getElementById('loading-overlay');
+  if (!overlay) return;
+  if (loaderSafetyTimer) {
+    clearTimeout(loaderSafetyTimer);
+    loaderSafetyTimer = null;
   }
-  return ibveEmblemSvg(size);
+  // Reinicia as animações CSS de 1s sem criar loops infinitos.
+  const animated = overlay.querySelectorAll('.ibve-loader-ring-blue, .ibve-loader-ring-green, .ibve-loader-logo, .ibve-loader-label');
+  animated.forEach((el) => {
+    el.style.animation = 'none';
+    // Força reflow mínimo apenas para reiniciar a transição de 1s.
+    void el.offsetWidth;
+    el.style.animation = '';
+  });
+  loaderBootStartedAt = getNowMs();
+  overlay.classList.remove('is-hidden');
+  loaderSafetyTimer = setTimeout(() => hideLoadingOverlay(), LOADER_SAFETY_MS);
+}
+
+function hideLoadingOverlay() {
+  const overlay = document.getElementById('loading-overlay');
+  if (loaderSafetyTimer) {
+    clearTimeout(loaderSafetyTimer);
+    loaderSafetyTimer = null;
+  }
+  if (!overlay) return;
+  overlay.classList.add('is-hidden');
+}
+
+async function runWithLogoLoader(task) {
+  showLoadingOverlay();
+  const startedAt = getNowMs();
+  try {
+    return await Promise.race([
+      Promise.resolve().then(task),
+      new Promise((resolve) => setTimeout(resolve, LOADER_SAFETY_MS)),
+    ]);
+  } finally {
+    const elapsed = getNowMs() - startedAt;
+    const waitMs = Math.max(0, LOADER_DURATION_MS - elapsed);
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    hideLoadingOverlay();
+  }
+}
+
+function getLogoMarkup(size = 26) {
+  const src = appState.church.logoDataUrl || OFFICIAL_IBVE_LOGO_URL;
+  return `<img src="${escapeHtml(src)}" alt="Logo oficial da ${escapeHtml(appState.church.name)}" width="${size}" height="${size}" class="ibve-official-logo-img" />`;
 }
 
 const CELL_EDITORIAL_PHOTOS = [
@@ -4949,7 +5005,7 @@ function renderLoginGate() {
     <div class="auth-gate">
       <div class="auth-card">
         <div class="auth-brand">
-          <div class="auth-logo-slot">${getLogoMarkup(40)}</div>
+          <div class="auth-logo-slot">${getLogoMarkup(64)}</div>
           <h1 class="auth-title">${escapeHtml(appState.church.name)}</h1>
         </div>
 
@@ -5255,7 +5311,7 @@ async function handleClick(event) {
   }
 
   if (action === 'sync-supabase') {
-    await syncFromSupabase(false);
+    await runWithLogoLoader(() => syncFromSupabase(false));
     return;
   }
 
@@ -5459,12 +5515,12 @@ async function handleClick(event) {
     if (tx.receipt.storagePath && ui.authUser) {
       const signed = await getNotaFiscalSignedUrl(tx.receipt.storagePath, 300);
       if (signed.ok && signed.signedUrl) {
-        downloadReceiptPdf(signed.signedUrl, tx.receipt.fileName || `${tx.id}.pdf`);
+        openPdfInNewTab(signed.signedUrl);
         return;
       }
     }
     if (tx.receipt.dataUrl) {
-      downloadReceiptPdf(tx.receipt.dataUrl, tx.receipt.fileName || 'nota-fiscal.pdf');
+      openPdfInNewTab(tx.receipt.dataUrl);
     } else {
       showToast('Faça login para acessar o PDF no bucket privado notas-fiscais-pdf.', 'error');
     }
@@ -5511,7 +5567,7 @@ async function handleClick(event) {
     }
     const signed = await getRoteiroCelulaSignedUrl(guide.storagePath, 300);
     if (signed.ok && signed.signedUrl) {
-      downloadReceiptPdf(signed.signedUrl, guide.fileName || `${guide.id}.pdf`);
+      openPdfInNewTab(signed.signedUrl);
       return;
     }
     showToast(signed.error || 'Não foi possível gerar link assinado para o PDF.', 'error');
@@ -7368,6 +7424,9 @@ function applyAuthUser(user) {
 }
 
 async function bootstrapSupabase() {
+  if (loaderSafetyTimer) clearTimeout(loaderSafetyTimer);
+  loaderSafetyTimer = setTimeout(() => hideLoadingOverlay(), LOADER_SAFETY_MS);
+
   let sessionRes = { ok: false, user: null };
   try {
     sessionRes = await getCurrentSupabaseSession();
@@ -7392,6 +7451,14 @@ async function bootstrapSupabase() {
     renderApp();
   } else {
     renderApp();
+  }
+
+  const elapsed = getNowMs() - loaderBootStartedAt;
+  const remaining = Math.max(0, LOADER_DURATION_MS - elapsed);
+  if (remaining > 0) {
+    setTimeout(() => hideLoadingOverlay(), remaining);
+  } else {
+    hideLoadingOverlay();
   }
 
   await onSupabaseAuthChange(async (session) => {

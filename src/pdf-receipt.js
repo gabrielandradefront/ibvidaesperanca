@@ -191,3 +191,30 @@ export function downloadReceiptPdf(dataUrl, fileName) {
   a.click();
   a.remove();
 }
+
+/**
+ * Abre um PDF (URL assinada remota ou dataURL local convertido em Blob URL) em uma nova aba,
+ * nunca substituindo a aba atual (_self). Não utiliza window.open para compatibilidade com iframes.
+ * @param {string} urlOrDataUrl
+ */
+export function openPdfInNewTab(urlOrDataUrl) {
+  if (!urlOrDataUrl) return;
+  const isDataUrl = String(urlOrDataUrl).startsWith('data:');
+  const href = isDataUrl ? URL.createObjectURL(dataUrlToPdfBlob(urlOrDataUrl)) : urlOrDataUrl;
+  const a = document.createElement('a');
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  if (isDataUrl) {
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(href);
+      } catch {
+        // Ignora caso já tenha sido revogado pelo navegador.
+      }
+    }, 60000);
+  }
+}
