@@ -728,6 +728,7 @@ function createSeedState() {
       },
     ],
     cellGuides: [],
+    carouselMedia: [],
     pendingSurvey: PENDING_SURVEY_ITEMS.map((item) => ({ ...item })),
   };
 }
@@ -1116,6 +1117,29 @@ export function normalizeState(raw) {
             fileName: String(item.fileName || 'roteiro.pdf'),
             createdAt: String(item.createdAt || item.created_at || ''),
           }))
+      : [],
+    carouselMedia: Array.isArray(raw.carouselMedia)
+      ? raw.carouselMedia
+          .filter((item) => item && item.id && (item.url || item.midia_url))
+          .map((item, idx) => ({
+            id: String(item.id),
+            type:
+              String(item.type || item.tipo || 'imagem')
+                .trim()
+                .toLowerCase() === 'video'
+                ? 'video'
+                : 'imagem',
+            title: String(item.title || item.titulo || '').trim(),
+            subtitle: String(item.subtitle || item.subtitulo || '').trim(),
+            url: String(item.url || item.midia_url || '').trim(),
+            storagePath: String(item.storagePath || item.storage_path || '').trim(),
+            order: Number.isFinite(Number(item.order ?? item.ordem))
+              ? Number(item.order ?? item.ordem)
+              : idx + 1,
+            active: (item.active ?? item.ativo) !== false,
+            createdAt: String(item.createdAt || item.created_at || ''),
+          }))
+          .sort((a, b) => a.order - b.order)
       : [],
     pendingSurvey:
       Array.isArray(raw.pendingSurvey) && raw.pendingSurvey.length > 0

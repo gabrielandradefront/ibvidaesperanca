@@ -39,6 +39,7 @@ import { icon } from './icons.js';
 import {
   getSyncStatus,
   signInWithSupabase,
+  signUpWithSupabase,
   signOutSupabase,
   getCurrentSupabaseSession,
   onSupabaseAuthChange,
@@ -69,6 +70,10 @@ import {
   deleteRoteiroCelula,
   getRoteiroCelulaSignedUrl,
   uploadMidiaIbve,
+  removeMidiaIbve,
+  fetchCarrosselMidiasPublic,
+  upsertCarrosselMidia,
+  deleteCarrosselMidia,
   getOfflineQueueCount,
   flushOfflineQueue,
 } from './supabase-sync.js';
@@ -83,15 +88,20 @@ let appState = loadState();
 const ui = {
   role: 'visitante',
   tab: 'inicio',
-  authUser: null, // { id, email, role_base, setor_designado, ativo } quando autenticado via Supabase Auth
+  authUser: null, // { id, user_id, nome, email, role_base, setor_designado, celula_designada_id, ativo, status_aprovacao } quando autenticado via Supabase Auth
   authChecked: false, // evita exibir painéis internos antes de validar a sessão Supabase
   authLoading: false,
   authError: '',
+  authNotice: '',
+  authMode: 'login', // 'login' | 'signup'
   lastLoginEmail: '',
+  lastSignupName: '',
   guestMode: false, // true apenas quando o usuário escolhe "Continuar como visitante"
   syncing: false,
   sessionEmail: '',
   bannerPlaying: true,
+  carouselIndex: 0,
+  carouselPaused: false,
   // Filtros
   cellSearch: '',
   cellSector: 'Todos',
@@ -122,6 +132,9 @@ const ui = {
 
 let pendingModalReceiptFile = null;
 let pendingGuidePdfFile = null;
+let pendingCarouselFile = null;
+let carouselAutoTimer = null;
+let carouselTouchStartX = null;
 
 const TABS_BY_ROLE = {
   visitante: [
@@ -246,6 +259,30 @@ function canManageLeadership() {
 
 function canManageEvents() {
   return ['pastor', 'desenvolvedor'].includes(getActiveScope().baseRole);
+}
+
+function getProfileApprovalStatus(userOrPerm) {
+  if (!userOrPerm) return 'aprovado';
+  const raw = String(userOrPerm.status_aprovacao ?? userOrPerm.approvalStatus ?? '')
+    .trim()
+    .toLowerCase();
+  if (raw === 'pendente' || raw === 'aprovado' || raw === 'recusado') return raw;
+  return userOrPerm.ativo === false ? 'pendente' : 'aprovado';
+}
+
+function isUserBlockedByApproval(user) {
+  if (!user) return false;
+  const status = getProfileApprovalStatus(user);
+  return user.ativo === false || status === 'pendente' || status === 'recusado';
+}
+
+function getPendingSignupRequests() {
+  return (appState.emailPermissions || [])
+    .filter((p) => {
+      const email = String(p?.email || '').trim().toLowerCase();
+      return Boolean(email) && getProfileApprovalStatus(p) === 'pendente';
+    })
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 }
 
 function formatCurrencyMask(raw) {
@@ -633,6 +670,7 @@ function notifyRemoteResult(res, offlineLabel) {
 
 async function syncFromSupabase(silent = false) {
   if (ui.syncing) return;
+  if (ui.authUser && isUserBlockedByApproval(ui.authUser)) return;
   ui.syncing = true;
   if (ui.authUser && (typeof navigator === 'undefined' || navigator.onLine !== false) && getOfflineQueueCount() > 0) {
     const queueRes = await flushOfflineQueue();
@@ -667,6 +705,7 @@ async function syncFromSupabase(silent = false) {
       ...(res.patch.financeScenarios ? { financeScenarios: res.patch.financeScenarios } : {}),
       ...(res.patch.membershipRequests ? { membershipRequests: res.patch.membershipRequests } : {}),
       ...(res.patch.emailPermissions ? { emailPermissions: res.patch.emailPermissions } : {}),
+      ...(res.patch.carouselMedia ? { carouselMedia: res.patch.carouselMedia } : {}),
       church: nextChurch,
       inspireSchool: nextInspire,
     });
@@ -1235,8 +1274,13 @@ function getUnifiedMembershipRecords() {
   const roleByEmail = new Map();
   for (const perm of appState.emailPermissions || []) {
     const emailKey = String(perm?.email || '').trim().toLowerCase();
+    if (!emailKey) continue;
+    const approvalStatus = getProfileApprovalStatus(perm);
+    if (approvalStatus === 'pendente' || approvalStatus === 'recusado' || perm.ativo === false) {
+      continue;
+    }
     const roleId = normalizeRoleId(perm?.baseRole ?? perm?.role_base);
-    if (!emailKey || !STAFF_ROLE_IDS.includes(roleId)) continue;
+    if (!STAFF_ROLE_IDS.includes(roleId) && roleId !== 'membro') continue;
     const roleObj = ROLES.find((r) => r.id === roleId);
     const sectorVal = perm.sector ?? perm.setor_designado ?? null;
     const cellIdVal = perm.cellId ?? perm.celula_designada_id ?? null;
@@ -1244,7 +1288,7 @@ function getUnifiedMembershipRecords() {
     roleByEmail.set(emailKey, {
       perm,
       roleId,
-      roleLabel: roleObj?.shortLabel || roleObj?.label || roleId,
+      roleLabel: roleId === 'membro' ? 'Membro' : roleObj?.shortLabel || roleObj?.label || roleId,
       sector: sectorVal || linkedCell?.sector || '',
       linkedCell,
     });
@@ -1279,7 +1323,7 @@ function getUnifiedMembershipRecords() {
       fullName,
       phone: linkedCell?.leaderPhone || '',
       email: perm.email,
-      reason: 'Membro com função',
+      reason: roleId === 'membro' ? 'Membro cadastrado' : 'Membro com função',
       originChurch: '',
       cellInterest: linkedCell
         ? `${linkedCell.name} (${linkedCell.sector})`
@@ -1298,6 +1342,62 @@ function getUnifiedMembershipRecords() {
   }
 
   return [...baseRecords, ...derivedMembers];
+}
+
+function renderPendingSignupsCard() {
+  if (!canManageLeadership()) return '';
+  const pending = getPendingSignupRequests();
+  if (pending.length === 0) return '';
+
+  return `
+    <section class="card stack-sm signup-pending-card" aria-label="Solicitações de cadastro">
+      <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:center;">
+        <div class="row-wrap" style="gap:8px; align-items:center;">
+          ${icon('users', 16)}
+          <h2 class="section-title" style="margin:0; font-size:15px;">Solicitações de cadastro</h2>
+          <span class="chip chip-blue tabular">${pending.length} pendente${pending.length > 1 ? 's' : ''}</span>
+        </div>
+      </div>
+      <div class="signup-pending-list">
+        ${pending
+          .map((req) => {
+            const displayName = String(req.nome || '').trim() || formatNameFromEmail(req.email);
+            const dateLabel = req.createdAt ? formatDateBR(req.createdAt) : 'Data não informada';
+            return `
+              <div class="signup-pending-row">
+                <div class="signup-pending-info">
+                  <span class="signup-pending-name">${escapeHtml(displayName)}</span>
+                  <span class="signup-pending-meta">${escapeHtml(req.email)} · Pedido em ${escapeHtml(dateLabel)}</span>
+                </div>
+                <div class="signup-pending-actions">
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    data-action="open-approve-signup"
+                    data-id="${escapeHtml(String(req.id || ''))}"
+                    data-email="${escapeHtml(req.email)}"
+                  >
+                    ${icon('check', 14)}
+                    <span>Aprovar</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-outline btn-sm"
+                    data-action="reject-signup"
+                    data-id="${escapeHtml(String(req.id || ''))}"
+                    data-email="${escapeHtml(req.email)}"
+                  >
+                    ${icon('x', 14)}
+                    <span>Recusar</span>
+                  </button>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </section>
+  `;
 }
 
 function renderMembershipQueue(canDecide = true) {
@@ -1396,6 +1496,8 @@ function renderMembershipQueue(canDecide = true) {
         ${renderDownloadMetricsButton()}
       </div>
     </div>
+
+    ${renderPendingSignupsCard()}
 
     <div class="stats-grid stats-grid-4">
       <div class="stat-card">
@@ -2394,6 +2496,257 @@ function renderInspireSchoolView() {
   `;
 }
 
+function isSafeCarouselUrl(url) {
+  const clean = String(url || '').trim();
+  if (!clean) return false;
+  if (clean.startsWith('/') && !clean.startsWith('//')) return true;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function getCarouselPlaceholderSlides() {
+  return [
+    {
+      id: 'ph_tema_2026',
+      type: 'imagem',
+      title: appState.church.yearTheme || '2026 — Aprofundando na Verdade',
+      subtitle: appState.church.name || 'Igreja Batista Vida e Esperança',
+      url: EDITORIAL_IMAGES.festiveBanner,
+      order: 1,
+      active: true,
+      isPlaceholder: true,
+    },
+    {
+      id: 'ph_culto_domingo',
+      type: 'imagem',
+      title: 'Culto de Domingo — 18h30',
+      subtitle: 'Há espaço para você aqui na casa do Pai',
+      url: EDITORIAL_IMAGES.worshipHall,
+      order: 2,
+      active: true,
+      isPlaceholder: true,
+    },
+    {
+      id: 'ph_celulas',
+      type: 'imagem',
+      title: 'Células nos lares',
+      subtitle: 'Comunhão, Palavra e cuidado perto de você',
+      url: EDITORIAL_IMAGES.cellLivingRoom,
+      order: 3,
+      active: true,
+      isPlaceholder: true,
+    },
+  ];
+}
+
+function getActiveCarouselSlides() {
+  const remoteActive = (Array.isArray(appState.carouselMedia) ? appState.carouselMedia : [])
+    .filter((item) => item && item.active !== false && isSafeCarouselUrl(item.url))
+    .sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
+  if (remoteActive.length > 0) return remoteActive;
+  return getCarouselPlaceholderSlides();
+}
+
+function renderHeroCarousel() {
+  const slides = getActiveCarouselSlides();
+  const total = slides.length;
+  const activeIdx = ((Number(ui.carouselIndex || 0) % total) + total) % total;
+  ui.carouselIndex = activeIdx;
+  const canManage = isDeveloper();
+
+  return `
+    <section
+      id="hero-carousel"
+      class="hero-carousel editorial-enter"
+      aria-roledescription="carousel"
+      aria-label="Destaques e eventos da semana"
+    >
+      ${
+        canManage
+          ? `<button type="button" class="hero-carousel-manage-btn" data-action="open-carousel-manager">
+              ${icon('settings', 13)}
+              <span>Gerenciar carrossel</span>
+            </button>`
+          : ''
+      }
+
+      <div class="hero-carousel-track">
+        ${slides
+          .map((slide, idx) => {
+            const isActive = idx === activeIdx;
+            const mediaHtml =
+              slide.type === 'video'
+                ? `<video
+                    class="hero-carousel-media"
+                    src="${escapeHtml(slide.url)}"
+                    autoplay
+                    muted
+                    loop
+                    playsinline
+                    preload="${isActive ? 'auto' : 'metadata'}"
+                  ></video>`
+                : `<img
+                    class="hero-carousel-media"
+                    src="${escapeHtml(slide.url)}"
+                    alt="${escapeHtml(slide.title || 'Destaque IBVE')}"
+                    referrerPolicy="no-referrer"
+                    loading="${isActive ? 'eager' : 'lazy'}"
+                  />`;
+            return `
+              <div
+                class="hero-carousel-slide ${isActive ? 'is-active' : ''}"
+                data-carousel-slide="${idx}"
+                role="group"
+                aria-roledescription="slide"
+                aria-label="${idx + 1} de ${total}"
+                aria-hidden="${isActive ? 'false' : 'true'}"
+              >
+                ${mediaHtml}
+                <div class="hero-carousel-scrim" aria-hidden="true"></div>
+                <div class="hero-carousel-caption">
+                  ${slide.title ? `<h1 class="hero-carousel-title">${escapeHtml(slide.title)}</h1>` : ''}
+                  ${slide.subtitle ? `<p class="hero-carousel-subtitle">${escapeHtml(slide.subtitle)}</p>` : ''}
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+
+      ${
+        total > 1
+          ? `
+            <button type="button" class="hero-carousel-arrow is-prev" data-action="carousel-prev" aria-label="Slide anterior">
+              ${icon('chevronLeft', 18)}
+            </button>
+            <button type="button" class="hero-carousel-arrow is-next" data-action="carousel-next" aria-label="Próximo slide">
+              ${icon('chevronRight', 18)}
+            </button>
+            <div class="hero-carousel-dots" role="tablist" aria-label="Selecionar destaque">
+              ${slides
+                .map(
+                  (slide, idx) => `
+                  <button
+                    type="button"
+                    role="tab"
+                    class="hero-carousel-dot ${idx === activeIdx ? 'is-active' : ''}"
+                    data-action="carousel-goto"
+                    data-index="${idx}"
+                    aria-selected="${idx === activeIdx ? 'true' : 'false'}"
+                    aria-label="Ir para slide ${idx + 1}: ${escapeHtml(slide.title || 'Destaque')}"
+                  ></button>
+                `
+                )
+                .join('')}
+            </div>
+          `
+          : ''
+      }
+    </section>
+  `;
+}
+
+function clearHeroCarouselTimer() {
+  if (carouselAutoTimer) {
+    clearInterval(carouselAutoTimer);
+    carouselAutoTimer = null;
+  }
+}
+
+function updateHeroCarouselDom(nextIdx) {
+  const el = document.getElementById('hero-carousel');
+  if (!el) return;
+  const slideNodes = el.querySelectorAll('[data-carousel-slide]');
+  const total = slideNodes.length;
+  if (total === 0) return;
+  const safeIdx = ((nextIdx % total) + total) % total;
+  ui.carouselIndex = safeIdx;
+
+  slideNodes.forEach((node, idx) => {
+    const active = idx === safeIdx;
+    node.classList.toggle('is-active', active);
+    node.setAttribute('aria-hidden', active ? 'false' : 'true');
+    const vid = node.querySelector('video');
+    if (vid instanceof HTMLVideoElement) {
+      if (active) {
+        vid.play?.().catch(() => {});
+      } else {
+        vid.pause?.();
+      }
+    }
+  });
+
+  const dotNodes = el.querySelectorAll('[data-action="carousel-goto"]');
+  dotNodes.forEach((dot, idx) => {
+    const active = idx === safeIdx;
+    dot.classList.toggle('is-active', active);
+    dot.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+}
+
+function initHeroCarousel() {
+  clearHeroCarouselTimer();
+  const el = document.getElementById('hero-carousel');
+  if (!el) return;
+  const slideNodes = el.querySelectorAll('[data-carousel-slide]');
+  if (slideNodes.length <= 1) return;
+
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  const pause = () => {
+    ui.carouselPaused = true;
+  };
+  const resume = () => {
+    ui.carouselPaused = false;
+  };
+
+  el.addEventListener('mouseenter', pause);
+  el.addEventListener('mouseleave', resume);
+  el.addEventListener('focusin', pause);
+  el.addEventListener('focusout', resume);
+  el.addEventListener(
+    'touchstart',
+    (e) => {
+      pause();
+      carouselTouchStartX = e.touches?.[0]?.clientX ?? null;
+    },
+    { passive: true }
+  );
+  el.addEventListener(
+    'touchend',
+    (e) => {
+      const endX = e.changedTouches?.[0]?.clientX ?? null;
+      if (carouselTouchStartX !== null && endX !== null) {
+        const delta = endX - carouselTouchStartX;
+        if (Math.abs(delta) > 42) {
+          updateHeroCarouselDom(ui.carouselIndex + (delta < 0 ? 1 : -1));
+        }
+      }
+      carouselTouchStartX = null;
+      resume();
+    },
+    { passive: true }
+  );
+
+  if (!prefersReduced) {
+    carouselAutoTimer = setInterval(() => {
+      if (!document.getElementById('hero-carousel')) {
+        clearHeroCarouselTimer();
+        return;
+      }
+      if (!ui.carouselPaused && !document.hidden) {
+        updateHeroCarouselDom(ui.carouselIndex + 1);
+      }
+    }, 6000);
+  }
+}
+
 function renderVisitante() {
   if (ui.tab === 'atividades') return renderActivitiesView(false);
 
@@ -2606,7 +2959,6 @@ function renderVisitante() {
   }
 
   // Início (Hub de Jornada — Visitante / Membro)
-  const customVideoUrl = String(appState.church.bannerVideoUrl || '').trim();
   const isLoggedIn = Boolean(ui.authUser);
   const memberEmail = ui.authUser?.email || '';
   const memberDisplayName = memberEmail
@@ -2668,9 +3020,6 @@ function renderVisitante() {
     `;
 
   const publicEmail = appState.church.publicEmail || 'ibve1962@gmail.com';
-  const welcomeLine =
-    appState.church.welcomeMessage ||
-    'Bem-vindo à família IBVE. Há espaço para você aqui na casa do Pai.';
   const sermon = appState.church.sermonSummary || {
     title: 'Aprofundando na Verdade',
     verse: 'João 8:32',
@@ -2679,45 +3028,7 @@ function renderVisitante() {
   };
 
   return `
-    <section class="video-banner ${ui.bannerPlaying ? 'is-playing' : ''} editorial-enter" aria-label="Banner em vídeo do culto festivo">
-      ${
-        customVideoUrl
-          ? `<video
-              id="hero-banner-video"
-              class="video-banner-media"
-              src="${escapeHtml(customVideoUrl)}"
-              poster="${escapeHtml(EDITORIAL_IMAGES.festiveBanner)}"
-              autoplay
-              loop
-              muted
-              playsinline
-            ></video>`
-          : `<img
-              class="video-banner-media video-banner-media-sim"
-              src="${escapeHtml(EDITORIAL_IMAGES.festiveBanner)}"
-              alt="Culto festivo da ${escapeHtml(appState.church.name)}"
-              referrerPolicy="no-referrer"
-            />`
-      }
-      <div class="video-banner-scrim"></div>
-      <div class="video-banner-content">
-        <span class="banner-year-theme">${escapeHtml(appState.church.yearTheme || '2026 — Aprofundando na Verdade')}</span>
-        <div class="row-between" style="align-items:flex-end; gap:10px; flex-wrap:wrap;">
-          <div class="banner-brand-row">
-            <span class="banner-logo-slot">${getLogoMarkup(28)}</span>
-            <h1 class="video-banner-title">${escapeHtml(appState.church.name)}</h1>
-          </div>
-          <button type="button" class="video-play-btn" data-action="toggle-banner-play" aria-label="${ui.bannerPlaying ? 'Pausar prévia' : 'Reproduzir prévia'}">
-            ${icon(ui.bannerPlaying ? 'pause' : 'play', 14)}
-            <span>${ui.bannerPlaying ? 'Pausar' : 'Reproduzir'}</span>
-          </button>
-        </div>
-        <p class="banner-welcome-line">${escapeHtml(welcomeLine)}</p>
-      </div>
-      <div class="video-progress-track" aria-hidden="true">
-        <div class="video-progress-fill"></div>
-      </div>
-    </section>
+    ${renderHeroCarousel()}
 
     ${memberHubCard}
 
@@ -3355,6 +3666,94 @@ function renderAdminConfig() {
             }
           </div>
         </div>
+      </div>
+    </details>
+
+    <!-- Mídias do carrossel (carrossel_midias + midias-ibve — exclusivo Desenvolvedor) -->
+    <details class="collapsible" id="carousel-manager-section" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('image', 16)} Mídias do carrossel</span>
+          <span class="summary-sub">
+            ${(() => {
+              const all = Array.isArray(appState.carouselMedia) ? appState.carouselMedia : [];
+              const activeCount = all.filter((m) => m.active !== false).length;
+              return all.length > 0
+                ? `${all.length} item(ns) · ${activeCount} ativo(s) em carrossel_midias`
+                : 'Usando 3 slides padrão até adicionar mídias em carrossel_midias';
+            })()}
+          </span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+          <p class="field-hint" style="margin:0;">
+            Gerencie fotos e vídeos exibidos no topo do Hub de Jornada (bucket público <code>midias-ibve</code>).
+          </p>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-add-carousel-media">
+            ${icon('upload', 14)}
+            <span>Adicionar mídia</span>
+          </button>
+        </div>
+
+        ${(() => {
+          const items = [...(Array.isArray(appState.carouselMedia) ? appState.carouselMedia : [])].sort(
+            (a, b) => Number(a.order || 0) - Number(b.order || 0)
+          );
+          if (items.length === 0) {
+            return `<div class="empty-state">${icon('image', 22)}<span>Nenhuma mídia cadastrada. Clique em <strong>Adicionar mídia</strong> para personalizar o carrossel.</span></div>`;
+          }
+          return `
+            <div class="carousel-admin-list">
+              ${items
+                .map((item) => {
+                  const isConfirming =
+                    ui.confirmDelete?.type === 'carousel' && ui.confirmDelete?.id === item.id;
+                  const thumbHtml =
+                    item.type === 'video'
+                      ? `<video src="${escapeHtml(item.url)}" muted playsinline preload="metadata"></video>`
+                      : `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.title || 'Mídia do carrossel')}" referrerpolicy="no-referrer" />`;
+                  return `
+                    <div class="carousel-admin-row">
+                      <div class="carousel-admin-thumb">${thumbHtml}</div>
+                      <div class="carousel-admin-info">
+                        <span class="carousel-admin-title">${escapeHtml(item.title || 'Sem título')}</span>
+                        ${item.subtitle ? `<span class="carousel-admin-sub">${escapeHtml(item.subtitle)}</span>` : ''}
+                        <div class="carousel-admin-meta">
+                          <span class="chip ${item.type === 'video' ? 'chip-blue' : ''}">${item.type === 'video' ? 'Vídeo' : 'Imagem'}</span>
+                          <span class="mono">Ordem ${escapeHtml(String(item.order ?? 1))}</span>
+                          <span class="status-text ${item.active !== false ? 'status-aprovada' : 'status-recusada'}">${item.active !== false ? 'Ativo' : 'Inativo'}</span>
+                          <span>${item.storagePath ? 'Storage' : 'Link'}</span>
+                        </div>
+                      </div>
+                      <div class="carousel-admin-actions">
+                        <button type="button" class="btn btn-outline btn-sm" data-action="open-edit-carousel-media" data-id="${escapeHtml(item.id)}">
+                          ${icon('edit', 13)}
+                          <span>Editar</span>
+                        </button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-action="ask-delete" data-type="carousel" data-id="${escapeHtml(item.id)}" aria-label="Excluir mídia">
+                          ${icon('trash', 14)}
+                        </button>
+                      </div>
+                      ${
+                        isConfirming
+                          ? `<div class="inline-confirm" style="width:100%;">
+                              <span>Excluir esta mídia do carrossel${item.storagePath ? ' e do bucket midias-ibve' : ''}?</span>
+                              <div class="row-wrap">
+                                <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                                <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
+                              </div>
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          `;
+        })()}
       </div>
     </details>
 
@@ -4046,6 +4445,7 @@ function closeModal() {
   ui.cropper = null;
   pendingModalReceiptFile = null;
   pendingGuidePdfFile = null;
+  pendingCarouselFile = null;
   const modalRoot = document.getElementById('modal-root');
   if (modalRoot) modalRoot.innerHTML = '';
 }
@@ -4846,6 +5246,189 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'approve-signup') {
+    if (!canManageLeadership()) {
+      closeModal();
+      return;
+    }
+    const emailKey = String(ui.modal.email || '').trim().toLowerCase();
+    const targetProfile = (appState.emailPermissions || []).find(
+      (p) =>
+        (ui.modal.id && String(p.id) === String(ui.modal.id)) ||
+        String(p.email || '').trim().toLowerCase() === emailKey
+    );
+    if (!targetProfile) {
+      closeModal();
+      return;
+    }
+    const displayName = String(targetProfile.nome || '').trim() || formatNameFromEmail(targetProfile.email);
+    const chosenRole = normalizeRoleId(ui.modal.roleBase || 'membro');
+    const chosenSector = SECTORS.includes(ui.modal.sector) ? ui.modal.sector : '';
+    const chosenCellId = ui.modal.cellId ? String(ui.modal.cellId) : '';
+    const needsSector = chosenRole === 'supervisor' || chosenRole === 'lider';
+    const needsCell = chosenRole === 'lider';
+    const roleOptions = [
+      { id: 'membro', label: 'Membro' },
+      { id: 'lider', label: 'Líder de célula' },
+      { id: 'supervisor', label: 'Supervisor de setor' },
+      { id: 'financeiro', label: 'Financeiro' },
+      { id: 'pastor', label: 'Pastor' },
+      { id: 'desenvolvedor', label: 'Desenvolvedor' },
+    ];
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-approve-signup">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-approve-signup">Aprovar cadastro</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-approve-signup" class="stack-md">
+            <input type="hidden" name="id" value="${escapeHtml(String(targetProfile.id || ''))}" />
+            <input type="hidden" name="email" value="${escapeHtml(targetProfile.email)}" />
+            <div class="summary-meta-box" style="padding:10px 12px; border:1px solid var(--border-hairline); border-radius:var(--radius-control); background:var(--bg-subtle);">
+              <strong style="display:block; font-size:14px; color:var(--text-primary);">${escapeHtml(displayName)}</strong>
+              <span style="font-size:12px; color:var(--text-muted);">${escapeHtml(targetProfile.email)}${targetProfile.createdAt ? ` · Pedido em ${escapeHtml(formatDateBR(targetProfile.createdAt))}` : ''}</span>
+            </div>
+
+            <div class="field">
+              <label class="label" for="approve-role">Função</label>
+              <select class="select" id="approve-role" name="roleBase" required>
+                ${roleOptions
+                  .map(
+                    (opt) =>
+                      `<option value="${escapeHtml(opt.id)}" ${chosenRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+
+            <div class="field" id="approve-sector-wrap" style="${needsSector ? '' : 'display:none;'}">
+              <label class="label" for="approve-sector">Setor</label>
+              <select class="select" id="approve-sector" name="sector" ${needsSector ? 'required' : 'disabled'}>
+                <option value="">Selecione o setor</option>
+                ${SECTORS.map(
+                  (s) =>
+                    `<option value="${escapeHtml(s)}" ${chosenSector === s ? 'selected' : ''}>Setor ${escapeHtml(s)}</option>`
+                ).join('')}
+              </select>
+            </div>
+
+            <div class="field" id="approve-cell-wrap" style="${needsCell ? '' : 'display:none;'}">
+              <label class="label" for="approve-cell">Célula</label>
+              <select class="select" id="approve-cell" name="cellId" ${needsCell ? 'required' : ''} ${!(needsCell && chosenSector) ? 'disabled' : ''}>
+                ${buildCellOptionsForSector(chosenSector, chosenCellId)}
+              </select>
+              <span class="field-hint">Selecione primeiro o setor para listar somente as células correspondentes.</span>
+            </div>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="submit" class="btn btn-primary">
+                ${icon('check', 15)}
+                <span>Confirmar aprovação</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'carousel-media') {
+    if (!isDeveloper()) {
+      closeModal();
+      return;
+    }
+    const existing = ui.modal.id
+      ? (appState.carouselMedia || []).find((m) => m.id === ui.modal.id)
+      : null;
+    const isEdit = Boolean(existing);
+    const chosenType = ui.modal.mediaType === 'video' ? 'video' : 'imagem';
+    const acceptAttr = chosenType === 'video' ? 'video/mp4,video/webm,video/*' : 'image/*';
+    const nextOrder =
+      (Array.isArray(appState.carouselMedia) ? appState.carouselMedia : []).reduce(
+        (max, item) => Math.max(max, Number(item.order || 0)),
+        0
+      ) + 1;
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-carousel">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-carousel">${isEdit ? 'Editar mídia do carrossel' : 'Adicionar mídia'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-carousel-media" class="stack-md">
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="carousel-media-type">Tipo de mídia</label>
+                <select class="select" id="carousel-media-type" name="type">
+                  <option value="imagem" ${chosenType === 'imagem' ? 'selected' : ''}>Imagem</option>
+                  <option value="video" ${chosenType === 'video' ? 'selected' : ''}>Vídeo</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="label" for="carousel-media-order">Ordem</label>
+                <input class="input tabular" id="carousel-media-order" name="order" type="number" min="1" required value="${escapeHtml(String(ui.modal.order ?? existing?.order ?? nextOrder))}" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="label" for="carousel-media-title">Título curto</label>
+              <input class="input" id="carousel-media-title" name="title" type="text" required maxlength="90" value="${escapeHtml(ui.modal.title ?? existing?.title ?? '')}" placeholder="Ex.: Culto de Domingo — 18h30" />
+            </div>
+
+            <div class="field">
+              <label class="label" for="carousel-media-subtitle">Subtítulo (opcional)</label>
+              <input class="input" id="carousel-media-subtitle" name="subtitle" type="text" maxlength="120" value="${escapeHtml(ui.modal.subtitle ?? existing?.subtitle ?? '')}" placeholder="Ex.: Rua Batuíra, 121 — Bangu" />
+            </div>
+
+            <div class="field">
+              <label class="label" for="carousel-file-input">Enviar arquivo para midias-ibve</label>
+              <input type="file" id="carousel-file-input" class="file-input-hidden" accept="${acceptAttr}" />
+              <div class="row-wrap" style="gap:8px; align-items:center;">
+                <label for="carousel-file-input" class="btn btn-outline btn-sm" style="cursor:pointer;">
+                  ${icon('upload', 14)}
+                  <span>${isEdit && existing?.storagePath ? 'Substituir arquivo' : 'Escolher arquivo'}</span>
+                </label>
+                <span class="field-hint" style="margin:0;">
+                  ${
+                    ui.modal.fileName
+                      ? escapeHtml(ui.modal.fileName)
+                      : existing?.storagePath
+                        ? `Atual: ${escapeHtml(existing.storagePath)}`
+                        : chosenType === 'video'
+                          ? 'MP4 ou WebM'
+                          : 'PNG, JPG ou WebP (16:9 recomendado)'
+                  }
+                </span>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="label" for="carousel-media-url">Ou informar URL direta (opcional ao enviar arquivo)</label>
+              <input class="input mono" id="carousel-media-url" name="url" type="url" value="${escapeHtml(ui.modal.url ?? existing?.url ?? '')}" placeholder="https://..." />
+            </div>
+
+            <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:500;">
+              <input type="checkbox" id="carousel-media-active" name="active" ${(ui.modal.active ?? existing?.active ?? true) ? 'checked' : ''} style="width:16px; height:16px; accent-color:var(--accent-green);" />
+              <span>Ativo no carrossel</span>
+            </label>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="submit" class="btn btn-primary">
+                ${icon('check', 15)}
+                <span>${isEdit ? 'Salvar alterações' : 'Publicar no carrossel'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'pix') {
     modalRoot.innerHTML = `
       <div class="modal-backdrop is-drawer" data-action="close-modal-backdrop">
@@ -4958,7 +5541,9 @@ function initCropperCanvas() {
 
 function getRoleNavCount(tabId) {
   if (tabId === 'membresia' && ['financeiro', 'pastor', 'desenvolvedor'].includes(ui.role)) {
-    const p = appState.membershipRequests.filter((r) => r.status === 'pendente').length;
+    const p =
+      appState.membershipRequests.filter((r) => r.status === 'pendente').length +
+      (canManageLeadership() ? getPendingSignupRequests().length : 0);
     return p > 0 ? String(p) : '';
   }
   if (tabId === 'alertas' && ui.role === 'supervisor') {
@@ -4989,15 +5574,68 @@ function renderMainContent() {
   return renderVisitante();
 }
 
+function renderApprovalStatusScreen(user) {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  syncBodyDensity('sobrio');
+  const status = getProfileApprovalStatus(user);
+  const isRejected = status === 'recusado';
+  const contactEmail = appState.church.publicEmail || 'ibve1962@gmail.com';
+  const displayName = String(user?.nome || '').trim();
+
+  root.innerHTML = `
+    <div class="auth-gate">
+      <div class="auth-card auth-status-card" role="status" aria-live="polite">
+        <div class="auth-brand">
+          <div class="auth-logo-slot">${getLogoMarkup(64)}</div>
+          <h1 class="auth-title">${escapeHtml(appState.church.name)}</h1>
+        </div>
+
+        ${
+          isRejected
+            ? `<p class="auth-status-message">
+                Seu acesso ao sistema não foi liberado neste momento. Caso precise de ajuda ou queira falar com a liderança, entre em contato pelo e-mail
+                <a class="auth-status-contact" href="mailto:${escapeHtml(contactEmail)}">${escapeHtml(contactEmail)}</a>.
+              </p>`
+            : `<p class="auth-status-message">
+                ${displayName ? `Olá, ${escapeHtml(displayName)}. ` : ''}Cadastro recebido! Aguarde a aprovação da liderança da família IBVE para acessar o sistema.
+              </p>`
+        }
+
+        <p class="auth-status-meta">${escapeHtml(user?.email || '')}</p>
+
+        <button type="button" class="btn btn-outline" style="width:100%; justify-content:center;" data-action="sign-out-supabase">
+          ${icon('logOut', 15)}
+          <span>Sair</span>
+        </button>
+      </div>
+
+      <p class="auth-gate-footer">
+        ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro')} · ${escapeHtml(contactEmail)}
+      </p>
+    </div>
+  `;
+
+  renderModal();
+}
+
 function renderLoginGate() {
   const root = document.getElementById('app');
   if (!root) return;
 
   syncBodyDensity('sobrio');
+  const isSignup = ui.authMode === 'signup';
   const errorHtml = ui.authError
     ? `<div class="auth-error" role="alert">
         ${icon('alertTriangle', 16)}
         <span>${escapeHtml(ui.authError)}</span>
+      </div>`
+    : '';
+  const noticeHtml = ui.authNotice
+    ? `<div class="auth-success" role="status">
+        ${icon('check', 16)}
+        <span>${escapeHtml(ui.authNotice)}</span>
       </div>`
     : '';
 
@@ -5015,21 +5653,50 @@ function renderLoginGate() {
                 ${icon('refresh', 16)}
                 <span>Verificando sessão...</span>
               </div>`
-            : `${errorHtml}
-              <form id="form-supabase-gate-login" class="stack-md" novalidate>
-                <div class="field">
-                  <label class="label" for="gate-email">E-mail</label>
-                  <input class="input" id="gate-email" name="email" type="email" required autocomplete="email" placeholder="voce@ibve.org.br" value="${escapeHtml(ui.lastLoginEmail)}" ${ui.authLoading ? 'disabled' : ''} />
-                </div>
-                <div class="field">
-                  <label class="label" for="gate-password">Senha</label>
-                  <input class="input" id="gate-password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" ${ui.authLoading ? 'disabled' : ''} />
-                </div>
-                <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;" ${ui.authLoading ? 'disabled' : ''}>
-                  ${icon('lock', 15)}
-                  <span>${ui.authLoading ? 'Entrando...' : 'Entrar'}</span>
-                </button>
-              </form>
+            : `${errorHtml}${noticeHtml}
+              ${
+                isSignup
+                  ? `<form id="form-supabase-signup" class="stack-md" novalidate>
+                      <div class="field">
+                        <label class="label" for="signup-name">Nome completo</label>
+                        <input class="input" id="signup-name" name="fullName" type="text" required autocomplete="name" placeholder="Seu nome completo" value="${escapeHtml(ui.lastSignupName)}" ${ui.authLoading ? 'disabled' : ''} />
+                      </div>
+                      <div class="field">
+                        <label class="label" for="signup-email">E-mail</label>
+                        <input class="input" id="signup-email" name="email" type="email" required autocomplete="email" placeholder="voce@exemplo.com" value="${escapeHtml(ui.lastLoginEmail)}" ${ui.authLoading ? 'disabled' : ''} />
+                      </div>
+                      <div class="field">
+                        <label class="label" for="signup-password">Senha</label>
+                        <input class="input" id="signup-password" name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="Mínimo de 6 caracteres" ${ui.authLoading ? 'disabled' : ''} />
+                      </div>
+                      <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;" ${ui.authLoading ? 'disabled' : ''}>
+                        ${icon('userPlus', 15)}
+                        <span>${ui.authLoading ? 'Criando conta...' : 'Criar conta'}</span>
+                      </button>
+                    </form>
+                    <div class="auth-mode-row">
+                      <span>Já tem conta?</span>
+                      <button type="button" class="auth-mode-link" data-action="switch-auth-mode" data-mode="login" ${ui.authLoading ? 'disabled' : ''}>Voltar para entrar</button>
+                    </div>`
+                  : `<form id="form-supabase-gate-login" class="stack-md" novalidate>
+                      <div class="field">
+                        <label class="label" for="gate-email">E-mail</label>
+                        <input class="input" id="gate-email" name="email" type="email" required autocomplete="email" placeholder="voce@ibve.org.br" value="${escapeHtml(ui.lastLoginEmail)}" ${ui.authLoading ? 'disabled' : ''} />
+                      </div>
+                      <div class="field">
+                        <label class="label" for="gate-password">Senha</label>
+                        <input class="input" id="gate-password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" ${ui.authLoading ? 'disabled' : ''} />
+                      </div>
+                      <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;" ${ui.authLoading ? 'disabled' : ''}>
+                        ${icon('lock', 15)}
+                        <span>${ui.authLoading ? 'Entrando...' : 'Entrar'}</span>
+                      </button>
+                    </form>
+                    <div class="auth-mode-row">
+                      <span>Novo por aqui?</span>
+                      <button type="button" class="auth-mode-link" data-action="switch-auth-mode" data-mode="signup" ${ui.authLoading ? 'disabled' : ''}>Criar conta</button>
+                    </div>`
+              }
 
               <div class="auth-divider"><span>ou</span></div>
 
@@ -5054,6 +5721,11 @@ function renderApp() {
 
   if (!ui.authUser && !ui.guestMode) {
     renderLoginGate();
+    return;
+  }
+
+  if (ui.authUser && isUserBlockedByApproval(ui.authUser)) {
+    renderApprovalStatusScreen(ui.authUser);
     return;
   }
 
@@ -5241,6 +5913,7 @@ function renderApp() {
   `;
 
   renderModal();
+  initHeroCarousel();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -5296,11 +5969,144 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'switch-auth-mode') {
+    const mode = target.dataset.mode === 'signup' ? 'signup' : 'login';
+    ui.authMode = mode;
+    ui.authError = '';
+    ui.authNotice = '';
+    renderLoginGate();
+    return;
+  }
+
+  if (action === 'carousel-prev') {
+    updateHeroCarouselDom(ui.carouselIndex - 1);
+    return;
+  }
+
+  if (action === 'carousel-next') {
+    updateHeroCarouselDom(ui.carouselIndex + 1);
+    return;
+  }
+
+  if (action === 'carousel-goto') {
+    const idx = Number(target.dataset.index || 0);
+    if (Number.isFinite(idx)) updateHeroCarouselDom(idx);
+    return;
+  }
+
+  if (action === 'open-carousel-manager') {
+    if (!isDeveloper()) return;
+    ui.role = 'desenvolvedor';
+    ui.tab = 'config';
+    renderApp();
+    setTimeout(() => {
+      const section = document.getElementById('carousel-manager-section');
+      if (section instanceof HTMLDetailsElement) section.open = true;
+      section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+    return;
+  }
+
+  if (action === 'open-add-carousel-media') {
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor gerencia o carrossel.', 'error');
+      return;
+    }
+    pendingCarouselFile = null;
+    ui.modal = {
+      type: 'carousel-media',
+      id: null,
+      mediaType: 'imagem',
+      title: '',
+      subtitle: '',
+      url: '',
+      order: undefined,
+      active: true,
+      fileName: '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-edit-carousel-media') {
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor gerencia o carrossel.', 'error');
+      return;
+    }
+    const existing = (appState.carouselMedia || []).find((m) => m.id === target.dataset.id);
+    if (!existing) return;
+    pendingCarouselFile = null;
+    ui.modal = {
+      type: 'carousel-media',
+      id: existing.id,
+      mediaType: existing.type === 'video' ? 'video' : 'imagem',
+      title: existing.title || '',
+      subtitle: existing.subtitle || '',
+      url: existing.url || '',
+      order: existing.order ?? 1,
+      active: existing.active !== false,
+      fileName: '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-approve-signup') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem aprovar cadastros.', 'error');
+      return;
+    }
+    ui.modal = {
+      type: 'approve-signup',
+      id: target.dataset.id || '',
+      email: String(target.dataset.email || '').trim().toLowerCase(),
+      roleBase: 'membro',
+      sector: '',
+      cellId: '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'reject-signup') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem recusar cadastros.', 'error');
+      return;
+    }
+    const id = String(target.dataset.id || '');
+    const emailKey = String(target.dataset.email || '').trim().toLowerCase();
+    let updatedProfile = null;
+    const nextList = (appState.emailPermissions || []).map((p) => {
+      const match =
+        (id && String(p.id) === id) ||
+        (emailKey && String(p.email || '').trim().toLowerCase() === emailKey);
+      if (match) {
+        updatedProfile = {
+          ...p,
+          status_aprovacao: 'recusado',
+          ativo: false,
+        };
+        return updatedProfile;
+      }
+      return p;
+    });
+    if (!updatedProfile) return;
+    persist({ ...appState, emailPermissions: nextList });
+    if (ui.authUser) {
+      notifyRemoteResult(await upsertPerfilAcesso(updatedProfile, getActiveScope().baseRole));
+    }
+    showToast(`Solicitação de ${updatedProfile.email} recusada.`, 'default');
+    renderApp();
+    return;
+  }
+
   if (action === 'sign-out-supabase') {
     await signOutSupabase();
     ui.authUser = null;
     ui.guestMode = false;
     ui.authError = '';
+    ui.authNotice = '';
+    ui.authMode = 'login';
     ui.sessionEmail = '';
     ui.role = 'visitante';
     ui.tab = 'inicio';
@@ -5911,6 +6717,23 @@ async function handleClick(event) {
       }
       showToast('Roteiro removido.', 'success');
       if (ui.modal?.type === 'cell-guide-history') renderModal();
+    } else if (pending.type === 'carousel') {
+      if (!isDeveloper()) {
+        showToast('Apenas o perfil Desenvolvedor pode excluir mídias do carrossel.', 'error');
+        return;
+      }
+      const targetItem = (appState.carouselMedia || []).find((m) => m.id === pending.id);
+      const nextItems = (appState.carouselMedia || []).filter((m) => m.id !== pending.id);
+      persist({ ...appState, carouselMedia: nextItems });
+      if (ui.carouselIndex >= Math.max(1, nextItems.filter((m) => m.active !== false).length)) {
+        ui.carouselIndex = 0;
+      }
+      if (ui.authUser && targetItem) {
+        notifyRemoteResult(
+          await deleteCarrosselMidia(targetItem.id, targetItem.storagePath, getActiveScope().baseRole)
+        );
+      }
+      showToast('Mídia removida do carrossel.', 'success');
     } else if (pending.type === 'reset') {
       appState = resetToSeed();
       ui.leaderCellId = appState.cells[0]?.id || '';
@@ -6194,6 +7017,33 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'approve-role' && ui.modal?.type === 'approve-signup') {
+    const chosenRole = normalizeRoleId(el.value || 'membro');
+    ui.modal.roleBase = chosenRole;
+    if (chosenRole !== 'supervisor' && chosenRole !== 'lider') {
+      ui.modal.sector = '';
+      ui.modal.cellId = '';
+    } else if (chosenRole === 'supervisor') {
+      ui.modal.cellId = '';
+    }
+    renderModal();
+    return;
+  }
+
+  if (el.id === 'approve-sector' && ui.modal?.type === 'approve-signup') {
+    const chosenSector = String(el.value || '').trim();
+    ui.modal.sector = SECTORS.includes(chosenSector) ? chosenSector : '';
+    // Trocar setor limpa automaticamente a célula selecionada
+    ui.modal.cellId = '';
+    renderModal();
+    return;
+  }
+
+  if (el.id === 'approve-cell' && ui.modal?.type === 'approve-signup') {
+    ui.modal.cellId = String(el.value || '').trim();
+    return;
+  }
+
   if (el.id === 'scenario-select') {
     ui.selectedScenarioId = el.value;
     renderApp();
@@ -6395,6 +7245,61 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'carousel-media-type' && ui.modal?.type === 'carousel-media') {
+    const titleEl = document.getElementById('carousel-media-title');
+    const subEl = document.getElementById('carousel-media-subtitle');
+    const orderEl = document.getElementById('carousel-media-order');
+    const urlEl = document.getElementById('carousel-media-url');
+    const activeEl = document.getElementById('carousel-media-active');
+    if (titleEl) ui.modal.title = titleEl.value;
+    if (subEl) ui.modal.subtitle = subEl.value;
+    if (orderEl) ui.modal.order = Number(orderEl.value || 1);
+    if (urlEl) ui.modal.url = urlEl.value;
+    if (activeEl instanceof HTMLInputElement) ui.modal.active = activeEl.checked;
+    ui.modal.mediaType = el.value === 'video' ? 'video' : 'imagem';
+    pendingCarouselFile = null;
+    ui.modal.fileName = '';
+    renderModal();
+    return;
+  }
+
+  if (el.id === 'carousel-file-input' && el.files && el.files[0] && ui.modal?.type === 'carousel-media') {
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor pode enviar mídias para midias-ibve.', 'error');
+      el.value = '';
+      return;
+    }
+    const file = el.files[0];
+    const isVideo = String(file.type || '').startsWith('video/');
+    const isImage = String(file.type || '').startsWith('image/');
+    if (!isVideo && !isImage) {
+      showToast('Envie uma imagem (PNG/JPG/WebP) ou vídeo (MP4/WebM).', 'error');
+      el.value = '';
+      return;
+    }
+    const maxBytes = isVideo ? 50 * 1024 * 1024 : 12 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showToast(isVideo ? 'O vídeo excede o limite de 50 MB.' : 'A imagem excede o limite de 12 MB.', 'error');
+      el.value = '';
+      return;
+    }
+    const titleEl = document.getElementById('carousel-media-title');
+    const subEl = document.getElementById('carousel-media-subtitle');
+    const orderEl = document.getElementById('carousel-media-order');
+    const urlEl = document.getElementById('carousel-media-url');
+    const activeEl = document.getElementById('carousel-media-active');
+    if (titleEl) ui.modal.title = titleEl.value;
+    if (subEl) ui.modal.subtitle = subEl.value;
+    if (orderEl) ui.modal.order = Number(orderEl.value || 1);
+    if (urlEl) ui.modal.url = urlEl.value;
+    if (activeEl instanceof HTMLInputElement) ui.modal.active = activeEl.checked;
+    ui.modal.mediaType = isVideo ? 'video' : 'imagem';
+    pendingCarouselFile = file;
+    ui.modal.fileName = file.name;
+    renderModal();
+    return;
+  }
+
   if (el.dataset.action === 'change-supervisor-sector') {
     if (!canManageLeadership()) {
       showToast('Apenas Pastores e Desenvolvedores podem alterar o setor do supervisor.', 'error');
@@ -6546,6 +7451,48 @@ async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
 
+  if (form.id === 'form-supabase-signup') {
+    event.preventDefault();
+    const data = new FormData(form);
+    const fullName = String(data.get('fullName') || '').trim();
+    const email = String(data.get('email') || '').trim().toLowerCase();
+    const password = String(data.get('password') || '');
+    ui.lastSignupName = fullName;
+    ui.lastLoginEmail = email;
+    ui.authError = '';
+    ui.authNotice = '';
+    ui.authLoading = true;
+    renderLoginGate();
+
+    const res = await signUpWithSupabase(fullName, email, password);
+    ui.authLoading = false;
+    if (!res.ok) {
+      ui.authError = res.error || 'Não foi possível criar sua conta.';
+      renderLoginGate();
+      showToast(ui.authError, 'error');
+      return;
+    }
+
+    ui.lastSignupName = '';
+    ui.guestMode = false;
+    ui.authError = '';
+    ui.authMode = 'login';
+
+    if (res.hasSession && res.user) {
+      ui.lastLoginEmail = '';
+      applyAuthUser(res.user);
+      showToast('Cadastro recebido! Aguarde a aprovação da liderança.', 'success');
+      renderApp();
+      return;
+    }
+
+    ui.authNotice =
+      'Cadastro recebido! Aguarde a aprovação da liderança da família IBVE para acessar o sistema. Se necessário, confirme o link enviado ao seu e-mail.';
+    renderLoginGate();
+    showToast('Cadastro recebido com sucesso.', 'success');
+    return;
+  }
+
   if (form.id === 'form-supabase-gate-login' || form.id === 'form-supabase-auth') {
     event.preventDefault();
     const isGate = form.id === 'form-supabase-gate-login';
@@ -6554,6 +7501,7 @@ async function handleSubmit(event) {
     const password = String(data.get('password') || '');
     ui.lastLoginEmail = email;
     ui.authError = '';
+    ui.authNotice = '';
     ui.authLoading = true;
     if (isGate) renderLoginGate();
     else renderModal();
@@ -6569,8 +7517,13 @@ async function handleSubmit(event) {
     ui.lastLoginEmail = '';
     ui.guestMode = false;
     ui.authError = '';
+    ui.authMode = 'login';
     applyAuthUser(res.user);
     closeModal();
+    if (isUserBlockedByApproval(res.user)) {
+      renderApp();
+      return;
+    }
     const roleLabel = ROLES.find((r) => r.id === getActiveScope().baseRole)?.label || res.user.role_base;
     const sectorSuffix =
       getActiveScope().baseRole === 'supervisor' && getActiveScope().sector
@@ -6579,6 +7532,82 @@ async function handleSubmit(event) {
     showToast(`Conectado como ${res.user.email} (${roleLabel}${sectorSuffix}).`, 'success');
     renderApp();
     await syncFromSupabase(true);
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-approve-signup') {
+    event.preventDefault();
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem aprovar cadastros.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const id = String(data.get('id') || '').trim();
+    const emailKey = String(data.get('email') || '').trim().toLowerCase();
+    const roleBase = normalizeRoleId(String(data.get('roleBase') || 'membro'));
+    const rawSector = String(data.get('sector') || '').trim();
+    const rawCellId = String(data.get('cellId') || '').trim();
+
+    if (roleBase === 'supervisor' && !SECTORS.includes(rawSector)) {
+      showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
+      return;
+    }
+    if (roleBase === 'lider') {
+      if (!SECTORS.includes(rawSector)) {
+        showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Líder.', 'error');
+        return;
+      }
+      const validCell = appState.cells.find((c) => c.id === rawCellId && c.sector === rawSector);
+      if (!validCell) {
+        showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
+        return;
+      }
+    }
+
+    const sector = roleBase === 'supervisor' || roleBase === 'lider' ? rawSector : null;
+    const cellId = roleBase === 'lider' ? rawCellId : null;
+    const list = appState.emailPermissions || [];
+    const matchIdx = list.findIndex(
+      (p) =>
+        (id && String(p.id) === id) ||
+        (emailKey && String(p.email || '').trim().toLowerCase() === emailKey)
+    );
+    if (matchIdx < 0) {
+      closeModal();
+      return;
+    }
+
+    const existing = list[matchIdx];
+    const updatedProfile = {
+      ...existing,
+      email: String(existing.email || emailKey).trim().toLowerCase(),
+      baseRole: roleBase,
+      role_base: roleBase,
+      sector,
+      setor_designado: sector,
+      cellId,
+      celula_designada_id: cellId,
+      ativo: true,
+      status_aprovacao: 'aprovado',
+    };
+    const nextList = list.filter((p, idx) => {
+      if (idx === matchIdx) return true;
+      return String(p.email || '').trim().toLowerCase() !== updatedProfile.email;
+    });
+    const finalIdx = nextList.findIndex((p) => p === existing);
+    if (finalIdx >= 0) nextList[finalIdx] = updatedProfile;
+
+    persist({ ...appState, emailPermissions: nextList });
+    if (ui.authUser) {
+      notifyRemoteResult(await upsertPerfilAcesso(updatedProfile, getActiveScope().baseRole));
+    }
+    const roleLabel =
+      roleBase === 'membro'
+        ? 'Membro'
+        : ROLES.find((r) => r.id === roleBase)?.label || roleBase;
+    closeModal();
+    showToast(`Cadastro de ${updatedProfile.nome || updatedProfile.email} aprovado como ${roleLabel}.`, 'success');
     renderApp();
     return;
   }
@@ -7384,6 +8413,104 @@ async function handleSubmit(event) {
     renderApp();
     return;
   }
+
+  if (form.id === 'form-carousel-media') {
+    event.preventDefault();
+    if (!isDeveloper()) {
+      showToast('Apenas o perfil Desenvolvedor gerencia as mídias do carrossel.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const mediaType = String(data.get('type') || 'imagem') === 'video' ? 'video' : 'imagem';
+    const title = String(data.get('title') || '').trim();
+    const subtitle = String(data.get('subtitle') || '').trim();
+    const order = Math.max(1, Number(data.get('order') || 1));
+    const active = Boolean(data.get('active'));
+    const rawUrl = String(data.get('url') || '').trim();
+
+    if (!title) {
+      showToast('Informe um título curto para o slide.', 'error');
+      return;
+    }
+
+    const existingId = ui.modal?.id || null;
+    const existing = existingId
+      ? (appState.carouselMedia || []).find((m) => m.id === existingId)
+      : null;
+
+    let finalUrl = rawUrl || existing?.url || '';
+    let storagePath = existing?.storagePath || '';
+    const oldStoragePath = existing?.storagePath || '';
+
+    if (pendingCarouselFile) {
+      if (!ui.authUser) {
+        showToast('Entre autenticado como Desenvolvedor para enviar mídias a midias-ibve.', 'error');
+        return;
+      }
+      const baseRole = getActiveScope().baseRole;
+      const safeName = `carrossel-${Date.now()}-${String(pendingCarouselFile.name || 'midia').replace(/[^a-zA-Z0-9._-]+/g, '-')}`;
+      showToast('Enviando mídia para midias-ibve...');
+      const uploadRes = await uploadMidiaIbve(pendingCarouselFile, 'banners', safeName, baseRole);
+      if (!uploadRes.ok || !uploadRes.publicUrl) {
+        showToast(uploadRes.error || 'Falha ao enviar mídia para midias-ibve.', 'error');
+        return;
+      }
+      finalUrl = uploadRes.publicUrl;
+      storagePath = uploadRes.storagePath || '';
+      if (oldStoragePath && oldStoragePath !== storagePath) {
+        await removeMidiaIbve(oldStoragePath, baseRole);
+      }
+    } else if (rawUrl && existing?.storagePath && rawUrl !== existing.url) {
+      storagePath = '';
+    }
+
+    if (!isSafeCarouselUrl(finalUrl)) {
+      showToast('Envie um arquivo ou informe uma URL válida (https:// ou http://).', 'error');
+      return;
+    }
+
+    const localItem = {
+      id: existing?.id || generateId('car'),
+      type: mediaType,
+      title,
+      subtitle,
+      url: finalUrl,
+      storagePath,
+      order,
+      active,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+
+    const currentList = Array.isArray(appState.carouselMedia) ? appState.carouselMedia : [];
+    const nextList = existing
+      ? currentList.map((m) => (m.id === existing.id ? localItem : m))
+      : [...currentList, localItem];
+    nextList.sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
+
+    persist({ ...appState, carouselMedia: nextList });
+
+    if (ui.authUser) {
+      const saveRes = await upsertCarrosselMidia(localItem, getActiveScope().baseRole);
+      notifyRemoteResult(saveRes);
+      if (saveRes?.ok && saveRes.row?.id && String(saveRes.row.id) !== localItem.id) {
+        const syncedItem = {
+          ...localItem,
+          id: String(saveRes.row.id),
+          storagePath: saveRes.row.storage_path || localItem.storagePath,
+          createdAt: saveRes.row.created_at || localItem.createdAt,
+        };
+        const patched = (appState.carouselMedia || [])
+          .map((m) => (m.id === localItem.id ? syncedItem : m))
+          .sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
+        persist({ ...appState, carouselMedia: patched });
+      }
+    }
+
+    closeModal();
+    showToast(existing ? 'Mídia do carrossel atualizada.' : 'Mídia adicionada ao carrossel.', 'success');
+    renderApp();
+    return;
+  }
 }
 
 function applyAuthUser(user) {
@@ -7396,27 +8523,35 @@ function applyAuthUser(user) {
     return;
   }
   const baseRole = normalizeRoleId(user.role_base);
+  const statusAprovacao = getProfileApprovalStatus(user);
+  const ativo = user.ativo !== false;
+  const blocked = ativo === false || statusAprovacao === 'pendente' || statusAprovacao === 'recusado';
   const sector =
-    (baseRole === 'supervisor' || baseRole === 'lider') && SECTORS.includes(user.setor_designado)
+    !blocked && (baseRole === 'supervisor' || baseRole === 'lider') && SECTORS.includes(user.setor_designado)
       ? user.setor_designado
       : null;
-  const cellId = baseRole === 'lider' && user.celula_designada_id ? String(user.celula_designada_id) : null;
+  const cellId =
+    !blocked && baseRole === 'lider' && user.celula_designada_id ? String(user.celula_designada_id) : null;
   ui.authUser = {
     id: user.id,
+    user_id: user.user_id || user.id || null,
+    nome: String(user.nome || '').trim(),
     email: user.email,
     role_base: baseRole,
     setor_designado: sector,
     celula_designada_id: cellId,
-    ativo: user.ativo !== false,
+    ativo,
+    status_aprovacao: statusAprovacao,
+    createdAt: user.createdAt || '',
   };
   ui.sessionEmail = user.email;
-  ui.role = baseRole;
-  if (sector) {
+  ui.role = blocked ? 'visitante' : baseRole;
+  if (!blocked && sector) {
     ui.supervisorSector = sector;
     ui.cellSector = sector;
     const scoped = appState.cells.filter((c) => c.sector === sector);
     ui.leaderCellId = cellId || scoped[0]?.id || '';
-  } else if (cellId) {
+  } else if (!blocked && cellId) {
     ui.leaderCellId = cellId;
   }
   syncBodyDensity(ui.role);
@@ -7447,10 +8582,20 @@ async function bootstrapSupabase() {
     ui.guestMode = false;
     applyAuthUser(sessionRes.user);
     renderApp();
-    await syncFromSupabase(true);
-    renderApp();
+    if (!isUserBlockedByApproval(sessionRes.user)) {
+      await syncFromSupabase(true);
+      renderApp();
+    }
   } else {
     renderApp();
+    fetchCarrosselMidiasPublic()
+      .then((res) => {
+        if (res?.ok && Array.isArray(res.items)) {
+          persist({ ...appState, carouselMedia: res.items });
+          if (ui.guestMode) renderApp();
+        }
+      })
+      .catch(() => {});
   }
 
   const elapsed = getNowMs() - loaderBootStartedAt;
@@ -7493,7 +8638,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('online', async () => {
-  if (!ui.authUser) {
+  if (!ui.authUser || isUserBlockedByApproval(ui.authUser)) {
     renderApp();
     return;
   }

@@ -131,7 +131,7 @@ function isUuid(value) {
 async function executeQueuedOperation(client, item) {
   const ref = client.from(item.table);
 
-  if (item.table === 'roteiros_celulas') {
+  if (item.table === 'roteiros_celulas' || item.table === 'carrossel_midias') {
     const cleanPayload =
       item.payload && typeof item.payload === 'object' ? { ...item.payload } : null;
     if (cleanPayload && 'id' in cleanPayload && !isUuid(cleanPayload.id)) {
@@ -376,6 +376,14 @@ export function getSyncStatus() {
 /* Auth + perfis_acesso                                                       */
 /* -------------------------------------------------------------------------- */
 
+function normalizeApprovalStatus(rawStatus, ativo) {
+  const s = String(rawStatus || '')
+    .trim()
+    .toLowerCase();
+  if (s === 'pendente' || s === 'aprovado' || s === 'recusado') return s;
+  return ativo === false ? 'pendente' : 'aprovado';
+}
+
 function mapPerfilRow(row) {
   if (!row) return null;
   const baseRole = normalizeRoleId(row.role_base ?? row.baseRole ?? row.role);
@@ -392,6 +400,13 @@ function mapPerfilRow(row) {
           : null
         : null;
   const cellId = baseRole === 'lider' && rawCellId ? String(rawCellId) : null;
+  const ativo = row.ativo !== false;
+  const status_aprovacao = normalizeApprovalStatus(row.status_aprovacao ?? row.approvalStatus, ativo);
+  const createdAt = row.created_at
+    ? String(row.created_at).slice(0, 10)
+    : row.createdAt
+      ? String(row.createdAt).slice(0, 10)
+      : '';
   return {
     id: row.id ?? row.user_id ?? row.email,
     user_id: row.user_id ?? null,
@@ -402,13 +417,15 @@ function mapPerfilRow(row) {
     sector,
     celula_designada_id: cellId,
     cellId,
-    ativo: row.ativo !== false,
-    nome: row.nome ?? row.full_name ?? '',
+    ativo,
+    status_aprovacao,
+    nome: String(row.nome ?? row.full_name ?? '').trim(),
+    createdAt,
   };
 }
 
 /**
- * Busca o perfil em `perfis_acesso` por user_id ou email.
+ * Busca o perfil em `perfis_acesso` por email ou user_id / id.
  * @param {any} client
  * @param {{ id?: string, email?: string }} user
  */
@@ -421,38 +438,132 @@ export async function fetchAccessProfile(client, user) {
     if (email) {
       query = query.ilike('email', email);
     } else if (user.id) {
-      query = query.eq('id', user.id);
+      query = query.eq('user_id', user.id);
     }
     const { data, error } = await query.maybeSingle();
     if (error) {
       return { ok: false, error: error.message };
     }
-    if (!data && user.id) {
-      const retry = await client
+    if (data) {
+      return { ok: true, profile: mapPerfilRow(data) };
+    }
+    if (user.id && UUID_RE.test(String(user.id))) {
+      const byUserId = await client
+        .from('perfis_acesso')
+        .select('*')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (byUserId.error) return { ok: false, error: byUserId.error.message };
+      if (byUserId.data) return { ok: true, profile: mapPerfilRow(byUserId.data) };
+
+      const byId = await client
         .from('perfis_acesso')
         .select('*')
         .eq('id', user.id)
         .maybeSingle();
-      if (retry.error) return { ok: false, error: retry.error.message };
-      if (!retry.data) {
-        return {
-          ok: false,
-          notFound: true,
-          error: 'Acesso não liberado. Este e-mail não possui perfil cadastrado em perfis_acesso.',
-        };
-      }
-      return { ok: true, profile: mapPerfilRow(retry.data) };
+      if (byId.error) return { ok: false, error: byId.error.message };
+      if (byId.data) return { ok: true, profile: mapPerfilRow(byId.data) };
     }
-    if (!data) {
-      return {
-        ok: false,
-        notFound: true,
-        error: 'Acesso não liberado. Este e-mail não possui perfil cadastrado em perfis_acesso.',
-      };
-    }
-    return { ok: true, profile: mapPerfilRow(data) };
+    return {
+      ok: false,
+      notFound: true,
+      error: 'Acesso não liberado. Este e-mail não possui perfil cadastrado em perfis_acesso.',
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Erro ao consultar perfis_acesso.' };
+  }
+}
+
+export async function signUpWithSupabase(fullName, email, password) {
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, error: 'Cliente Supabase indisponível (offline ou bloqueado).' };
+  }
+
+  const cleanName = String(fullName || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const rawPassword = String(password || '');
+  if (cleanName.length < 2) {
+    return { ok: false, error: 'Informe seu nome completo.' };
+  }
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { ok: false, error: 'Informe um e-mail válido.' };
+  }
+  if (rawPassword.length < 6) {
+    return { ok: false, error: 'A senha deve ter pelo menos 6 caracteres.' };
+  }
+
+  try {
+    const { data, error } = await client.auth.signUp({
+      email: cleanEmail,
+      password: rawPassword,
+      options: {
+        data: { nome: cleanName },
+      },
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+
+    const user = data?.user;
+    if (!user?.id) {
+      return { ok: false, error: 'Não foi possível concluir o cadastro. Tente novamente.' };
+    }
+
+    // Autocadastro SEMPRE nasce com privilégio mínimo e aguardando aprovação da liderança
+    const profilePayload = {
+      user_id: user.id,
+      nome: cleanName,
+      email: cleanEmail,
+      role_base: 'membro',
+      setor_designado: null,
+      celula_designada_id: null,
+      ativo: false,
+      status_aprovacao: 'pendente',
+    };
+
+    let profileSaved = false;
+    let profileError = '';
+    const upsertRes = await client
+      .from('perfis_acesso')
+      .upsert(profilePayload, { onConflict: 'email' });
+    if (!upsertRes.error) {
+      profileSaved = true;
+    } else {
+      const insertRes = await client.from('perfis_acesso').insert(profilePayload);
+      if (!insertRes.error) {
+        profileSaved = true;
+      } else {
+        profileError = insertRes.error.message || upsertRes.error.message;
+      }
+    }
+
+    const hasSession = Boolean(data?.session?.user);
+    const pendingUser = {
+      id: user.id,
+      user_id: user.id,
+      nome: cleanName,
+      email: cleanEmail,
+      role_base: 'membro',
+      setor_designado: null,
+      celula_designada_id: null,
+      ativo: false,
+      status_aprovacao: 'pendente',
+      createdAt: new Date().toISOString().slice(0, 10),
+    };
+
+    lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: null };
+    return {
+      ok: true,
+      pending: true,
+      hasSession,
+      needsEmailConfirm: !hasSession,
+      profileSaved,
+      profileError,
+      user: pendingUser,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Erro ao criar conta.' };
   }
 }
 
@@ -491,27 +602,30 @@ export async function signInWithSupabase(email, password) {
     }
 
     const profile = profileRes.profile;
-    if (profile.ativo === false) {
-      await client.auth.signOut();
-      lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: 'Perfil inativo.' };
-      return {
-        ok: false,
-        accessDenied: true,
-        deactivated: true,
-        error: 'Acesso não liberado. Este perfil está desativado em perfis_acesso.',
-      };
-    }
+    const isBlocked =
+      profile.ativo === false ||
+      profile.status_aprovacao === 'pendente' ||
+      profile.status_aprovacao === 'recusado';
 
-    lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: null };
+    // Mantém a sessão ativa para contas pendentes/inativas/recusadas para exibir a tela de espera com botão Sair
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      authenticated: !isBlocked,
+      lastError: null,
+    };
     return {
       ok: true,
       user: {
         id: user?.id || profile.id,
+        user_id: profile.user_id || user?.id || null,
+        nome: profile.nome || String(user?.user_metadata?.nome || '').trim(),
         email: cleanEmail,
         role_base: profile.role_base,
         setor_designado: profile.setor_designado,
         celula_designada_id: profile.celula_designada_id ?? null,
         ativo: profile.ativo,
+        status_aprovacao: profile.status_aprovacao,
+        createdAt: profile.createdAt || '',
       },
     };
   } catch (err) {
@@ -566,28 +680,30 @@ export async function getCurrentSupabaseSession() {
       };
     }
 
-    if (profileRes.profile.ativo === false) {
-      await client.auth.signOut();
-      lastSyncInfo = { ...lastSyncInfo, authenticated: false, lastError: 'Perfil inativo.' };
-      return {
-        ok: true,
-        user: null,
-        accessDenied: true,
-        deactivated: true,
-        error: 'Acesso não liberado. Este perfil está desativado em perfis_acesso.',
-      };
-    }
+    const profile = profileRes.profile;
+    const isBlocked =
+      profile.ativo === false ||
+      profile.status_aprovacao === 'pendente' ||
+      profile.status_aprovacao === 'recusado';
 
-    lastSyncInfo = { ...lastSyncInfo, authenticated: true, lastError: null };
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      authenticated: !isBlocked,
+      lastError: null,
+    };
     return {
       ok: true,
       user: {
         id: authUser.id,
-        email: String(authUser.email || profileRes.profile.email).toLowerCase(),
-        role_base: profileRes.profile.role_base,
-        setor_designado: profileRes.profile.setor_designado,
-        celula_designada_id: profileRes.profile.celula_designada_id ?? null,
-        ativo: profileRes.profile.ativo,
+        user_id: profile.user_id || authUser.id,
+        nome: profile.nome || String(authUser.user_metadata?.nome || '').trim(),
+        email: String(authUser.email || profile.email).toLowerCase(),
+        role_base: profile.role_base,
+        setor_designado: profile.setor_designado,
+        celula_designada_id: profile.celula_designada_id ?? null,
+        ativo: profile.ativo,
+        status_aprovacao: profile.status_aprovacao,
+        createdAt: profile.createdAt || '',
       },
     };
   } catch (err) {
@@ -776,6 +892,36 @@ function mapSimulacaoFromRemote(row) {
   };
 }
 
+function isSafeMediaUrl(url) {
+  const clean = String(url || '').trim();
+  if (!clean) return false;
+  if (clean.startsWith('/') && !clean.startsWith('//')) return true;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function mapCarrosselFromRemote(row) {
+  const rawType = String(row.tipo ?? row.type ?? 'imagem')
+    .trim()
+    .toLowerCase();
+  const rawUrl = String(row.url ?? row.midia_url ?? row.media_url ?? '').trim();
+  return {
+    id: String(row.id),
+    type: rawType === 'video' ? 'video' : 'imagem',
+    title: String(row.titulo ?? row.title ?? '').trim(),
+    subtitle: String(row.subtitulo ?? row.subtitle ?? '').trim(),
+    url: isSafeMediaUrl(rawUrl) ? rawUrl : '',
+    storagePath: String(row.storage_path ?? row.storagePath ?? '').trim(),
+    order: Number.isFinite(Number(row.ordem ?? row.order)) ? Number(row.ordem ?? row.order) : 1,
+    active: (row.ativo ?? row.active) !== false,
+    createdAt: row.created_at ? String(row.created_at) : '',
+  };
+}
+
 function mapRoteiroFromRemote(row) {
   const rawSector = row.setor_alvo ?? row.target_sector ?? null;
   const targetSector = SECTORS.includes(rawSector) ? rawSector : null;
@@ -843,6 +989,14 @@ export async function loadRemoteSnapshot(scope = {}) {
     };
     patch.inspireSchoolYoutubeUrl = cfgRows[0].inspire_youtube_url ?? '';
   }
+
+  // carrossel_midias (público/autenticado, ordenado por ordem)
+  const carrossel = await safeQuery(
+    'carrossel_midias',
+    client.from('carrossel_midias').select('*').order('ordem', { ascending: true }),
+    mapCarrosselFromRemote
+  );
+  if (carrossel) patch.carouselMedia = carrossel.filter((item) => item && item.url);
 
   // celulas (filtradas por setor_designado quando supervisor ou setor/celula quando lider)
   let celulasQuery = client.from('celulas').select('*');
@@ -951,14 +1105,22 @@ export async function loadRemoteSnapshot(scope = {}) {
 /* Operações CRUD nas tabelas reais                                           */
 /* -------------------------------------------------------------------------- */
 
-export async function upsertPerfilAcesso(perfil) {
+export async function upsertPerfilAcesso(perfil, activeBaseRole) {
+  if (activeBaseRole && !['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem gerenciar perfis de acesso.' };
+  }
   const role_base = normalizeRoleId(perfil.baseRole ?? perfil.role_base);
   const rawSector = String(perfil.sector ?? perfil.setor_designado ?? '').trim();
   const rawCellId = String(perfil.cellId ?? perfil.celula_designada_id ?? '').trim();
-  if (role_base === 'supervisor' && !SECTORS.includes(rawSector)) {
+  const ativo = perfil.ativo !== false;
+  const status_aprovacao = normalizeApprovalStatus(
+    perfil.status_aprovacao ?? perfil.approvalStatus,
+    ativo
+  );
+  if (status_aprovacao === 'aprovado' && role_base === 'supervisor' && !SECTORS.includes(rawSector)) {
     return { ok: false, error: 'Setor designado obrigatório para Supervisor (Azul, Verde ou Vermelho).' };
   }
-  if (role_base === 'lider') {
+  if (status_aprovacao === 'aprovado' && role_base === 'lider') {
     if (!SECTORS.includes(rawSector)) {
       return { ok: false, error: 'Setor designado obrigatório para Líder (Azul, Verde ou Vermelho).' };
     }
@@ -970,12 +1132,19 @@ export async function upsertPerfilAcesso(perfil) {
   const payload = {
     email,
     role_base,
-    setor_designado: role_base === 'supervisor' || role_base === 'lider' ? rawSector : null,
-    celula_designada_id: role_base === 'lider' ? rawCellId : null,
-    ativo: perfil.ativo !== false,
+    setor_designado: role_base === 'supervisor' || role_base === 'lider' ? (rawSector || null) : null,
+    celula_designada_id: role_base === 'lider' ? (rawCellId || null) : null,
+    ativo: status_aprovacao === 'aprovado' ? ativo : false,
+    status_aprovacao,
   };
+  if (perfil.nome !== undefined && String(perfil.nome).trim() !== '') {
+    payload.nome = String(perfil.nome).trim();
+  }
+  if (perfil.user_id && UUID_RE.test(String(perfil.user_id))) {
+    payload.user_id = String(perfil.user_id);
+  }
   if (perfil.id && UUID_RE.test(String(perfil.id))) {
-    payload.id = perfil.id;
+    payload.id = String(perfil.id);
   }
   return safeWrite(
     'perfis_acesso',
@@ -1510,4 +1679,189 @@ export async function getRoteiroCelulaSignedUrl(storagePath, expiresInSeconds = 
       error: err instanceof Error ? err.message : 'Erro ao abrir roteiro.',
     };
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Carrossel de eventos semanais: `carrossel_midias` + `midias-ibve`          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Busca itens ativos de `carrossel_midias` para visitantes e carregamento inicial.
+ */
+export async function fetchCarrosselMidiasPublic() {
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, items: null };
+  try {
+    const { data, error } = await client
+      .from('carrossel_midias')
+      .select('*')
+      .eq('ativo', true)
+      .order('ordem', { ascending: true });
+    if (error) {
+      return { ok: false, error: error.message, items: null };
+    }
+    const items = (Array.isArray(data) ? data : [])
+      .map(mapCarrosselFromRemote)
+      .filter((item) => item && item.url);
+    return { ok: true, items };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Erro ao carregar carrossel.',
+      items: null,
+    };
+  }
+}
+
+/**
+ * Grava ou atualiza item em `carrossel_midias` (exclusivo para `desenvolvedor`).
+ * Nunca envia IDs locais provisórios para a coluna UUID `id`.
+ * @param {{ id?: string, type: 'imagem' | 'video', title: string, subtitle?: string, url: string, storagePath?: string, order?: number, active?: boolean }} item
+ * @param {string} activeBaseRole
+ */
+export async function upsertCarrosselMidia(item, activeBaseRole) {
+  if (normalizeRoleId(activeBaseRole) !== 'desenvolvedor') {
+    return { ok: false, error: 'Apenas o perfil Desenvolvedor gerencia as mídias do carrossel.' };
+  }
+  const cleanUrl = String(item?.url || '').trim();
+  if (!isSafeMediaUrl(cleanUrl)) {
+    return { ok: false, error: 'Informe uma URL válida (https:// ou http://) ou envie um arquivo.' };
+  }
+  const hasUuidId = isUuid(item?.id);
+  const storagePath = String(item?.storagePath || '').trim();
+  const payload = {
+    ...(hasUuidId ? { id: String(item.id).trim() } : {}),
+    tipo: item?.type === 'video' ? 'video' : 'imagem',
+    titulo: String(item?.title || '').trim(),
+    subtitulo: String(item?.subtitle || '').trim() || null,
+    url: cleanUrl,
+    storage_path: storagePath || null,
+    ordem: Number.isFinite(Number(item?.order)) ? Number(item.order) : 1,
+    ativo: item?.active !== false,
+  };
+  const queueKey = hasUuidId ? payload.id : storagePath || `${payload.ordem}-${payload.titulo}`;
+
+  const client = await getSupabaseClient();
+  if (!client) {
+    enqueueOfflineWrite({ table: 'carrossel_midias', action: 'upsert', payload, key: queueKey });
+    return { ok: false, offline: true, queued: true, error: 'Offline.' };
+  }
+
+  try {
+    let queryResult;
+    if (hasUuidId) {
+      queryResult = await client
+        .from('carrossel_midias')
+        .upsert(payload)
+        .select('*')
+        .maybeSingle();
+    } else {
+      let existingId = null;
+      if (storagePath) {
+        const lookup = await client
+          .from('carrossel_midias')
+          .select('id')
+          .eq('storage_path', storagePath)
+          .limit(1);
+        if (lookup?.error) {
+          queryResult = lookup;
+        } else if (isUuid(lookup?.data?.[0]?.id)) {
+          existingId = lookup.data[0].id;
+        }
+      }
+      if (!queryResult) {
+        queryResult = existingId
+          ? await client
+              .from('carrossel_midias')
+              .update(payload)
+              .eq('id', existingId)
+              .select('*')
+              .maybeSingle()
+          : await client
+              .from('carrossel_midias')
+              .insert(payload)
+              .select('*')
+              .maybeSingle();
+      }
+    }
+
+    if (queryResult?.error) {
+      const offline = isNetworkError(queryResult.error.message);
+      if (offline) {
+        enqueueOfflineWrite({ table: 'carrossel_midias', action: 'upsert', payload, key: queueKey });
+      }
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: queryResult.error.message };
+      return { ok: false, offline, queued: offline, error: queryResult.error.message };
+    }
+
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    return { ok: true, offline: false, row: queryResult?.data || null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro ao salvar mídia do carrossel.';
+    const offline = isNetworkError(msg);
+    if (offline) {
+      enqueueOfflineWrite({ table: 'carrossel_midias', action: 'upsert', payload, key: queueKey });
+    }
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, queued: offline, error: msg };
+  }
+}
+
+/**
+ * Remove arquivo do bucket público `midias-ibve` (best-effort, exclusivo `desenvolvedor`).
+ * @param {string} storagePath
+ * @param {string} activeBaseRole
+ */
+export async function removeMidiaIbve(storagePath, activeBaseRole) {
+  if (normalizeRoleId(activeBaseRole) !== 'desenvolvedor') {
+    return { ok: false, error: 'Apenas o perfil Desenvolvedor pode remover arquivos de midias-ibve.' };
+  }
+  const cleanPath = String(storagePath || '').trim();
+  if (!cleanPath) return { ok: true };
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, offline: true, error: 'Offline.' };
+  try {
+    const { error } = await client.storage.from(STORAGE_BUCKETS.MEDIA_PUBLIC).remove([cleanPath]);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Erro ao remover arquivo.' };
+  }
+}
+
+/**
+ * Remove um item da tabela `carrossel_midias` e, se houver `storage_path`, remove também de `midias-ibve`.
+ * @param {string} id
+ * @param {string} storagePath
+ * @param {string} activeBaseRole
+ */
+export async function deleteCarrosselMidia(id, storagePath, activeBaseRole) {
+  if (normalizeRoleId(activeBaseRole) !== 'desenvolvedor') {
+    return { ok: false, error: 'Apenas o perfil Desenvolvedor pode excluir mídias do carrossel.' };
+  }
+  const cleanId = String(id || '').trim();
+  const cleanPath = String(storagePath || '').trim();
+  const hasUuidId = isUuid(cleanId);
+
+  if (cleanPath) {
+    await removeMidiaIbve(cleanPath, activeBaseRole);
+  }
+
+  if (!hasUuidId && !cleanPath) {
+    return { ok: true, localOnly: true };
+  }
+
+  const matchColumn = hasUuidId ? 'id' : 'storage_path';
+  const matchValue = hasUuidId ? cleanId : cleanPath;
+
+  return safeWrite(
+    'carrossel_midias',
+    (c) => c.from('carrossel_midias').delete().eq(matchColumn, matchValue),
+    { table: 'carrossel_midias', action: 'delete', matchColumn, matchValue, key: matchValue }
+  );
 }
