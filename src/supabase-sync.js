@@ -6,11 +6,12 @@
  * - Mantém o localStorage como cache/fallback offline seguro.
  * - Conecta Supabase Auth à tabela `perfis_acesso` (`role_base`, `setor_designado`, `ativo`).
  * - Conecta as tabelas reais:
- *     perfis_acesso, celulas, atividades, inspire_school_aulas, solicitacoes_membro,
- *     fontes_renda, categorias_gasto, lancamentos_financeiros, simulacoes_financeiras,
- *     config_sistema.
+ *     - perfis_acesso, celulas, roteiros_celulas, eventos (fallback atividades), inspire_school_aulas, solicitacoes_membro,
+ *     - fontes_renda, categorias_gasto, lancamentos_financeiros, simulacoes_financeiras,
+ *     - config_sistema.
  * - Conecta os buckets do Supabase Storage:
  *     - notas-fiscais-pdf (privado): sempre application/pdf em <ano>/<lancamento_id>.pdf
+ *     - roteiros-celulas-pdf (privado): sempre application/pdf em <ano>/<roteiro_id>.pdf
  *     - midias-ibve (público): logo, vídeo/banner paisagem e capas (somente desenvolvedor)
  */
 
@@ -22,6 +23,7 @@ const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_7b5HTNMH485Ug0iOkjn0vA_czC_bXB
 
 export const STORAGE_BUCKETS = {
   RECEIPTS_PRIVATE: 'notas-fiscais-pdf',
+  CELL_GUIDES_PRIVATE: 'roteiros-celulas-pdf',
   MEDIA_PUBLIC: 'midias-ibve',
 };
 
@@ -595,30 +597,69 @@ export function mapCellsForRemote(cells) {
 }
 
 function mapAtividadeFromRemote(row) {
+  const rawBadge = String(row.badge_status ?? row.badgeStatus ?? '').trim();
+  const validBadges = new Set(['em_breve', 'destaque', 'encerrado']);
+  let rawPix = row.chaves_pix ?? row.pixKeys ?? [];
+  if (typeof rawPix === 'string') {
+    try {
+      rawPix = JSON.parse(rawPix);
+    } catch {
+      rawPix = [];
+    }
+  }
+  const pixKeys = Array.isArray(rawPix)
+    ? rawPix
+        .filter((p) => p && (p.key || p.chave))
+        .map((p) => ({
+          label: String(p.label ?? p.rotulo ?? 'Pix').trim() || 'Pix',
+          key: String(p.key ?? p.chave ?? '').trim(),
+        }))
+    : [];
+  const isRecurring = Boolean(row.recorrente ?? row.is_recurring ?? row.tipo_evento === 'fixo');
   return {
     id: row.id,
     title: row.titulo ?? row.title ?? '',
+    isRecurring,
+    weekday: isRecurring ? String(row.dia_semana ?? row.weekday ?? 'Domingo') : '',
     date: row.data ?? row.activity_date ?? row.date ?? '',
     time: row.horario ?? row.time_label ?? row.time ?? '',
     location: row.local ?? row.location ?? '',
     category: row.categoria ?? row.category ?? 'Culto',
     tag: row.tag ?? (row.inspire ? 'Inspire' : ''),
     status: row.status ?? 'futura',
+    badgeStatus: validBadges.has(rawBadge) ? rawBadge : '',
+    acceptsDonations: Boolean(row.aceita_doacoes ?? row.accepts_donations ?? false),
+    pixKeys,
     description: row.descricao ?? row.description ?? '',
     imageUrl: row.capa_url ?? row.image_url ?? row.imageUrl ?? '',
   };
 }
 
 function mapAtividadeToRemote(act) {
+  const isRecurring = Boolean(act.isRecurring);
+  const validBadges = new Set(['em_breve', 'destaque', 'encerrado']);
+  const pixKeys = Array.isArray(act.pixKeys)
+    ? act.pixKeys
+        .filter((p) => p && String(p.key || '').trim())
+        .map((p) => ({
+          label: String(p.label || 'Pix').trim(),
+          key: String(p.key || '').trim(),
+        }))
+    : [];
   return {
     id: act.id,
     titulo: act.title,
-    data: act.date,
-    horario: act.time,
-    local: act.location,
-    categoria: act.category,
+    recorrente: isRecurring,
+    dia_semana: isRecurring ? act.weekday || 'Domingo' : null,
+    data: isRecurring ? null : act.date || null,
+    horario: act.time || '',
+    local: act.location || '',
+    categoria: act.category || 'Culto',
     tag: act.tag || '',
     status: act.status || 'futura',
+    badge_status: validBadges.has(act.badgeStatus) ? act.badgeStatus : null,
+    aceita_doacoes: Boolean(act.acceptsDonations),
+    chaves_pix: Boolean(act.acceptsDonations) ? pixKeys : [],
     descricao: act.description || '',
     capa_url: act.imageUrl || '',
   };
@@ -689,6 +730,26 @@ function mapSimulacaoFromRemote(row) {
   };
 }
 
+function mapRoteiroFromRemote(row) {
+  const rawSector = row.setor_alvo ?? row.target_sector ?? null;
+  const targetSector = SECTORS.includes(rawSector) ? rawSector : null;
+  const weekDate = row.semana_referencia ? String(row.semana_referencia).slice(0, 10) : '';
+  const safeBase = String(row.titulo || 'roteiro')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return {
+    id: String(row.id),
+    title: String(row.titulo ?? row.title ?? 'Roteiro da semana'),
+    weekDate,
+    storagePath: String(row.storage_path ?? ''),
+    targetSector,
+    fileName: row.arquivo_nome || `${safeBase || 'roteiro'}-${weekDate || 'semana'}.pdf`,
+    createdAt: row.created_at ? String(row.created_at) : '',
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Leitura consolidada respeitando papel/escopo                               */
 /* -------------------------------------------------------------------------- */
@@ -748,8 +809,24 @@ export async function loadRemoteSnapshot(scope = {}) {
   const celulas = await safeQuery('celulas', celulasQuery, mapCelulaFromRemote);
   if (celulas) patch.cells = celulas;
 
-  // atividades
-  const atividades = await safeQuery('atividades', client.from('atividades').select('*'), mapAtividadeFromRemote);
+  // roteiros_celulas (oculto para visitante e membro; filtrado por setor para lider/supervisor)
+  if (level >= getRoleLevel('lider')) {
+    let roteirosQuery = client
+      .from('roteiros_celulas')
+      .select('*')
+      .order('semana_referencia', { ascending: false });
+    if ((baseRole === 'lider' || baseRole === 'supervisor') && SECTORS.includes(scope.sector)) {
+      roteirosQuery = roteirosQuery.or(`setor_alvo.is.null,setor_alvo.eq.${scope.sector}`);
+    }
+    const roteiros = await safeQuery('roteiros_celulas', roteirosQuery, mapRoteiroFromRemote);
+    if (roteiros) patch.cellGuides = roteiros;
+  }
+
+  // eventos (com fallback para atividades caso a tabela legada seja usada)
+  let atividades = await safeQuery('eventos', client.from('eventos').select('*'), mapAtividadeFromRemote);
+  if (!atividades) {
+    atividades = await safeQuery('atividades', client.from('atividades').select('*'), mapAtividadeFromRemote);
+  }
   if (atividades) patch.activities = atividades;
 
   // inspire_school_aulas (liberado a partir de membro via cascata)
@@ -889,22 +966,31 @@ export async function deleteCelula(id) {
   );
 }
 
-export async function upsertAtividade(act) {
+export async function upsertEvento(act, activeBaseRole) {
+  if (activeBaseRole && !['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem criar ou editar eventos.' };
+  }
   const payload = mapAtividadeToRemote(act);
   return safeWrite(
-    'atividades',
-    (client) => client.from('atividades').upsert(payload),
-    { table: 'atividades', action: 'upsert', payload, key: payload.id }
+    'eventos',
+    (client) => client.from('eventos').upsert(payload),
+    { table: 'eventos', action: 'upsert', payload, key: payload.id }
   );
 }
 
-export async function deleteAtividade(id) {
+export async function deleteEvento(id, activeBaseRole) {
+  if (activeBaseRole && !['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem remover eventos.' };
+  }
   return safeWrite(
-    'atividades',
-    (client) => client.from('atividades').delete().eq('id', id),
-    { table: 'atividades', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+    'eventos',
+    (client) => client.from('eventos').delete().eq('id', id),
+    { table: 'eventos', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
   );
 }
+
+export const upsertAtividade = upsertEvento;
+export const deleteAtividade = deleteEvento;
 
 export async function upsertInspireAula(aula) {
   const payload = {
@@ -1174,6 +1260,128 @@ export async function uploadMidiaIbve(file, folder, fileName, activeBaseRole) {
       ok: false,
       offline: isNetworkError(err),
       error: err instanceof Error ? err.message : 'Erro ao enviar mídia.',
+    };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Roteiros de células: tabela `roteiros_celulas` + `roteiros-celulas-pdf`    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Envia o PDF do roteiro da semana para o bucket privado `roteiros-celulas-pdf`.
+ * Permitido apenas para `pastor` e `desenvolvedor`.
+ * @param {File | Blob} pdfFile
+ * @param {string} weekDate
+ * @param {string} roteiroId
+ * @param {string} activeBaseRole
+ */
+export async function uploadRoteiroCelulaPdf(pdfFile, weekDate, roteiroId, activeBaseRole) {
+  if (!['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem publicar roteiros.' };
+  }
+  const client = await getSupabaseClient();
+  if (!client) return { ok: false, offline: true, error: 'Offline.' };
+
+  const safeYear =
+    String(weekDate || new Date().getFullYear()).replace(/\D/g, '').slice(0, 4) ||
+    String(new Date().getFullYear());
+  const safeId = String(roteiroId || 'roteiro').replace(/[^a-zA-Z0-9_-]/g, '');
+  const storagePath = `${safeYear}/${safeId}.pdf`;
+
+  try {
+    const { error } = await client.storage
+      .from(STORAGE_BUCKETS.CELL_GUIDES_PRIVATE)
+      .upload(storagePath, pdfFile, {
+        contentType: 'application/pdf',
+        upsert: true,
+      });
+    if (error) {
+      return { ok: false, offline: isNetworkError(error.message), error: error.message };
+    }
+    return { ok: true, storagePath, bucket: STORAGE_BUCKETS.CELL_GUIDES_PRIVATE };
+  } catch (err) {
+    return {
+      ok: false,
+      offline: isNetworkError(err),
+      error: err instanceof Error ? err.message : 'Erro ao enviar roteiro PDF.',
+    };
+  }
+}
+
+/**
+ * Grava ou atualiza os metadados na tabela `roteiros_celulas`.
+ * @param {{ id: string, title: string, weekDate: string, storagePath: string, targetSector?: string | null }} guide
+ * @param {string} activeBaseRole
+ */
+export async function upsertRoteiroCelula(guide, activeBaseRole) {
+  if (!['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem salvar roteiros.' };
+  }
+  const payload = {
+    id: guide.id,
+    titulo: guide.title,
+    semana_referencia: guide.weekDate,
+    storage_path: guide.storagePath,
+    setor_alvo: SECTORS.includes(guide.targetSector) ? guide.targetSector : null,
+  };
+  return safeWrite(
+    'roteiros_celulas',
+    (client) => client.from('roteiros_celulas').upsert(payload),
+    { table: 'roteiros_celulas', action: 'upsert', payload, key: guide.id }
+  );
+}
+
+/**
+ * Remove o roteiro da tabela `roteiros_celulas` e tenta remover o PDF do bucket privado.
+ * @param {string} id
+ * @param {string} storagePath
+ * @param {string} activeBaseRole
+ */
+export async function deleteRoteiroCelula(id, storagePath, activeBaseRole) {
+  if (!['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem excluir roteiros.' };
+  }
+  const client = await getSupabaseClient();
+  if (client && storagePath) {
+    try {
+      await client.storage.from(STORAGE_BUCKETS.CELL_GUIDES_PRIVATE).remove([storagePath]);
+    } catch {
+      // Remoção do arquivo no bucket é best-effort caso RLS impeça ou esteja offline.
+    }
+  }
+  return safeWrite(
+    'roteiros_celulas',
+    (c) => c.from('roteiros_celulas').delete().eq('id', id),
+    { table: 'roteiros_celulas', action: 'delete', keyColumn: 'id', key: id }
+  );
+}
+
+/**
+ * Gera URL assinada temporária para abrir/baixar o PDF do bucket privado `roteiros-celulas-pdf`.
+ * @param {string} storagePath
+ * @param {number} [expiresInSeconds]
+ */
+export async function getRoteiroCelulaSignedUrl(storagePath, expiresInSeconds = 300) {
+  const client = await getSupabaseClient();
+  if (!client || !storagePath) return { ok: false, offline: !client, error: 'Offline.' };
+  try {
+    const { data, error } = await client.storage
+      .from(STORAGE_BUCKETS.CELL_GUIDES_PRIVATE)
+      .createSignedUrl(storagePath, expiresInSeconds);
+    if (error || !data?.signedUrl) {
+      return {
+        ok: false,
+        offline: isNetworkError(error?.message),
+        error: error?.message || 'Não foi possível gerar link assinado para o roteiro.',
+      };
+    }
+    return { ok: true, signedUrl: data.signedUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      offline: isNetworkError(err),
+      error: err instanceof Error ? err.message : 'Erro ao abrir roteiro.',
     };
   }
 }

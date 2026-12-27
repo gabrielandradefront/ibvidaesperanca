@@ -128,10 +128,27 @@ export const IBVE_MINISTRY_HIGHLIGHTS = [
   {
     id: 'hl_marajo',
     label: 'Missões',
-    title: '1ª expedição ao Marajó (2026)',
-    detail: 'Parceria Missão Tenda (igreja Viva).',
+    title: '2ª expedição ao Marajó',
+    detail: 'Em breve · Parceria Missão Tenda (igreja Viva).',
     imageKey: 'worshipHall',
   },
+];
+
+export const WEEKDAY_OPTIONS = [
+  'Domingo',
+  'Segunda-feira',
+  'Terça-feira',
+  'Quarta-feira',
+  'Quinta-feira',
+  'Sexta-feira',
+  'Sábado',
+];
+
+export const EVENT_BADGE_OPTIONS = [
+  { id: '', label: 'Sem badge' },
+  { id: 'em_breve', label: 'Em breve' },
+  { id: 'destaque', label: 'Destaque' },
+  { id: 'encerrado', label: 'Encerrado' },
 ];
 
 function createSeedState() {
@@ -398,100 +415,163 @@ function createSeedState() {
       {
         id: 'act_01',
         title: 'Culto de Celebração Dominical',
+        isRecurring: true,
+        weekday: 'Domingo',
         date: '2026-12-27',
         time: '18h30',
         location: 'Rua Batuíra, 121 — Bangu',
         category: 'Culto',
         status: 'futura',
+        badgeStatus: 'destaque',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Nosso encontro semanal na casa do Pai. Há espaço para você aqui.',
+        imageUrl: EDITORIAL_IMAGES.worshipHall,
+      },
+      {
+        id: 'act_10',
+        title: '2ª Expedição ao Marajó',
+        isRecurring: false,
+        weekday: '',
+        date: '2027-07-17',
+        time: '—',
+        location: 'Ilha de Marajó — PA',
+        category: 'Missões',
+        status: 'futura',
+        badgeStatus: 'em_breve',
+        acceptsDonations: true,
+        pixKeys: [
+          { label: 'Missões Marajó', key: 'financeiro@ibve-exemplo.org.br' },
+        ],
+        description: 'Parceria Missão Tenda (igreja Viva). Apoie esta expedição missionária via Pix.',
         imageUrl: EDITORIAL_IMAGES.worshipHall,
       },
       {
         id: 'act_02',
         title: 'Encontro Restaurados',
+        isRecurring: false,
+        weekday: '',
         date: '2027-01-16',
         time: '09h00',
         location: 'Templo IBVE',
         category: 'Retiro / Encontro',
         status: 'futura',
+        badgeStatus: 'em_breve',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Tempo especial de cuidado, cura e restauração para a família IBVE.',
         imageUrl: EDITORIAL_IMAGES.fellowship,
       },
       {
         id: 'act_03',
         title: 'Festa da Multiplicação',
+        isRecurring: false,
+        weekday: '',
         date: '2027-02-07',
         time: '18h30',
         location: 'Templo IBVE',
         category: 'Células',
         status: 'futura',
+        badgeStatus: 'em_breve',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Celebração das células e setores Azul, Verde e Vermelho.',
         imageUrl: EDITORIAL_IMAGES.cellLivingRoom,
       },
       {
         id: 'act_04',
         title: 'Evangelismo de rua',
+        isRecurring: false,
+        weekday: '',
         date: '2027-01-23',
         time: '09h30',
         location: 'Bangu — RJ',
         category: 'Missões',
         status: 'futura',
+        badgeStatus: 'em_breve',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Ação evangelística da congregação levando a Palavra ao bairro.',
         imageUrl: EDITORIAL_IMAGES.bibleStudy,
       },
       {
         id: 'act_05',
         title: '1ª expedição ao Marajó (2026)',
+        isRecurring: false,
+        weekday: '',
         date: '2026-07-18',
         time: '—',
         location: 'Ilha de Marajó — PA',
         category: 'Missões',
         status: 'realizada',
+        badgeStatus: 'encerrado',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Parceria Missão Tenda (igreja Viva).',
         imageUrl: EDITORIAL_IMAGES.worshipHall,
       },
       {
         id: 'act_06',
         title: 'Cantata de Natal',
+        isRecurring: false,
+        weekday: '',
         date: '2026-12-20',
         time: '18h30',
         location: 'Templo IBVE',
         category: 'Evento',
         status: 'realizada',
+        badgeStatus: 'encerrado',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Noite especial de celebração do nascimento de Cristo.',
         imageUrl: EDITORIAL_IMAGES.festiveBanner,
       },
       {
         id: 'act_07',
         title: 'Batismos e recepção de novos membros',
+        isRecurring: false,
+        weekday: '',
         date: '2026-11-29',
         time: '18h30',
         location: 'Templo IBVE',
         category: 'Membresia',
         status: 'realizada',
+        badgeStatus: 'encerrado',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Celebração de batismo público e acolhimento na família IBVE.',
         imageUrl: EDITORIAL_IMAGES.worshipHall,
       },
       {
         id: 'act_08',
         title: 'Festa na Roça',
+        isRecurring: false,
+        weekday: '',
         date: '2026-06-27',
         time: '17h00',
         location: 'Rua Batuíra, 121 — Bangu',
         category: 'Comunhão',
         status: 'realizada',
+        badgeStatus: 'encerrado',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Confraternização anual com famílias e convidados.',
         imageUrl: EDITORIAL_IMAGES.fellowship,
       },
       {
         id: 'act_09',
         title: 'Noite Inspire Jovens',
+        isRecurring: false,
+        weekday: '',
         date: '2027-01-30',
         time: '19h30',
         location: 'Templo IBVE',
         category: 'Jovens',
         tag: 'Inspire',
         status: 'futura',
+        badgeStatus: 'destaque',
+        acceptsDonations: false,
+        pixKeys: [],
         description: 'Louvor, palavra e comunhão voltada para jovens e adolescentes.',
         imageUrl: EDITORIAL_IMAGES.festiveBanner,
       },
@@ -647,6 +727,7 @@ function createSeedState() {
         createdAt: '2026-12-19',
       },
     ],
+    cellGuides: [],
     pendingSurvey: PENDING_SURVEY_ITEMS.map((item) => ({ ...item })),
   };
 }
@@ -969,7 +1050,38 @@ export function normalizeState(raw) {
         : seed.financeScenarios,
     supervisors: Array.isArray(raw.supervisors) ? raw.supervisors : seed.supervisors,
     cells: Array.isArray(raw.cells) ? raw.cells : seed.cells,
-    activities: Array.isArray(raw.activities) ? raw.activities : seed.activities,
+    activities: (() => {
+      const validBadges = new Set(['em_breve', 'destaque', 'encerrado']);
+      const baseList = Array.isArray(raw.activities) ? raw.activities : seed.activities;
+      const normalized = baseList.map((act) => {
+        const isRecurring = Boolean(act.isRecurring ?? act.recorrente ?? false);
+        const rawBadge = String(act.badgeStatus ?? act.badge_status ?? '').trim();
+        const rawPix = Array.isArray(act.pixKeys ?? act.chaves_pix)
+          ? (act.pixKeys ?? act.chaves_pix)
+              .filter((p) => p && (p.key || p.chave))
+              .map((p) => ({
+                label: String(p.label ?? p.rotulo ?? 'Pix').trim() || 'Pix',
+                key: String(p.key ?? p.chave ?? '').trim(),
+              }))
+          : [];
+        return {
+          ...act,
+          isRecurring,
+          weekday: isRecurring ? String(act.weekday || act.dia_semana || 'Domingo') : '',
+          acceptsDonations: Boolean(act.acceptsDonations ?? act.aceita_doacoes ?? false),
+          pixKeys: rawPix,
+          badgeStatus: validBadges.has(rawBadge) ? rawBadge : '',
+        };
+      });
+      const hasMarajo2 = normalized.some((a) =>
+        /2ª\s*expedição\s*ao\s*marajó/i.test(String(a.title || '')) || a.id === 'act_10'
+      );
+      if (!hasMarajo2) {
+        const marajo2 = seed.activities.find((a) => a.id === 'act_10');
+        if (marajo2) normalized.unshift(marajo2);
+      }
+      return normalized;
+    })(),
     membershipRequests: Array.isArray(raw.membershipRequests) ? raw.membershipRequests : seed.membershipRequests,
     financeTransactions: Array.isArray(raw.financeTransactions)
       ? raw.financeTransactions.map((tx) => ({
@@ -990,6 +1102,21 @@ export function normalizeState(raw) {
             createdAt: item.createdAt || '2026-12-20',
           }))
       : seed.cellPrayerRequests,
+    cellGuides: Array.isArray(raw.cellGuides)
+      ? raw.cellGuides
+          .filter((item) => item && item.id && item.title)
+          .map((item) => ({
+            id: String(item.id),
+            title: String(item.title || '').trim(),
+            weekDate: String(item.weekDate || item.semana_referencia || '').slice(0, 10),
+            storagePath: String(item.storagePath || item.storage_path || ''),
+            targetSector: SECTORS.includes(item.targetSector || item.setor_alvo)
+              ? item.targetSector || item.setor_alvo
+              : null,
+            fileName: String(item.fileName || 'roteiro.pdf'),
+            createdAt: String(item.createdAt || item.created_at || ''),
+          }))
+      : [],
     pendingSurvey:
       Array.isArray(raw.pendingSurvey) && raw.pendingSurvey.length > 0
         ? raw.pendingSurvey

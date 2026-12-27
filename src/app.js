@@ -14,6 +14,8 @@ import {
   DEFAULT_EXPENSE_CATEGORIES,
   PASTORAL_BODY,
   IBVE_MINISTRY_HIGHLIGHTS,
+  WEEKDAY_OPTIONS,
+  EVENT_BADGE_OPTIONS,
   normalizeRoleId,
   getRoleLevel,
   getAllowedRolesForBase,
@@ -45,8 +47,8 @@ import {
   deletePerfilAcesso,
   upsertCelula,
   deleteCelula,
-  upsertAtividade,
-  deleteAtividade,
+  upsertEvento,
+  deleteEvento,
   upsertInspireAula,
   deleteInspireAula,
   insertSolicitacaoMembro,
@@ -62,6 +64,10 @@ import {
   saveConfigSistema,
   uploadNotaFiscalPdf,
   getNotaFiscalSignedUrl,
+  uploadRoteiroCelulaPdf,
+  upsertRoteiroCelula,
+  deleteRoteiroCelula,
+  getRoteiroCelulaSignedUrl,
   uploadMidiaIbve,
   getOfflineQueueCount,
   flushOfflineQueue,
@@ -115,6 +121,7 @@ const ui = {
 };
 
 let pendingModalReceiptFile = null;
+let pendingGuidePdfFile = null;
 
 const TABS_BY_ROLE = {
   visitante: [
@@ -234,6 +241,10 @@ function isDeveloper() {
 }
 
 function canManageLeadership() {
+  return ['pastor', 'desenvolvedor'].includes(getActiveScope().baseRole);
+}
+
+function canManageEvents() {
   return ['pastor', 'desenvolvedor'].includes(getActiveScope().baseRole);
 }
 
@@ -890,37 +901,105 @@ function renderPixCard() {
   `;
 }
 
+function renderEventBadge(badgeStatus) {
+  if (badgeStatus === 'em_breve') {
+    return `<span class="event-badge event-badge-soon">Em breve</span>`;
+  }
+  if (badgeStatus === 'destaque') {
+    return `<span class="event-badge event-badge-featured">Destaque</span>`;
+  }
+  if (badgeStatus === 'encerrado') {
+    return `<span class="event-badge event-badge-closed">Encerrado</span>`;
+  }
+  return '';
+}
+
+function formatEventSchedule(act) {
+  const timeText = String(act.time || '').trim();
+  const hasTime = timeText && timeText !== '—';
+  if (act.isRecurring) {
+    const day = act.weekday || 'Domingo';
+    return hasTime ? `Fixo · Todo ${day} às ${timeText}` : `Fixo · Todo ${day}`;
+  }
+  const dateText = act.date ? formatDateBR(act.date) : 'Data a definir';
+  return hasTime ? `${dateText} às ${timeText}` : dateText;
+}
+
 function renderActivitiesView(canManage = false) {
+  const allowEdit = Boolean(canManage) && canManageEvents();
   const showPhotos = ui.role === 'visitante' || ui.role === 'membro';
-  const upcoming = [...appState.activities]
-    .filter((a) => a.status === 'futura')
-    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const recurring = [...appState.activities]
+    .filter((a) => a.isRecurring && a.status !== 'realizada')
+    .sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'pt-BR'));
+  const upcomingSingle = [...appState.activities]
+    .filter((a) => !a.isRecurring && a.status === 'futura')
+    .sort((a, b) => String(a.date || '9999-12-31').localeCompare(String(b.date || '9999-12-31')));
+  const upcoming = [...recurring, ...upcomingSingle];
   const past = [...appState.activities]
     .filter((a) => a.status === 'realizada')
-    .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
 
   const renderRow = (act, idx) => {
     const isConfirming = ui.confirmDelete?.type === 'act' && ui.confirmDelete?.id === act.id;
     const isInspire = act.tag === 'Inspire';
+    const pixKeys =
+      act.acceptsDonations && Array.isArray(act.pixKeys)
+        ? act.pixKeys.filter((p) => p && String(p.key || '').trim())
+        : [];
     const textContent = `
       <div class="item-row-inline">
-        <div class="stack-sm" style="gap:4px;">
-          <div class="row-wrap" style="gap:8px; align-items:center;">
+        <div class="stack-sm" style="gap:4px; flex:1; min-width:0;">
+          <div class="row-wrap" style="gap:6px; align-items:center;">
             <strong style="font-size:15px; font-weight:600; color:var(--text-primary);">${escapeHtml(act.title)}</strong>
+            ${renderEventBadge(act.badgeStatus)}
             ${isInspire ? `<span class="inspire-tag">Inspire</span>` : ''}
           </div>
           <div class="meta-inline">
-            <span>${escapeHtml(formatDateBR(act.date))} às ${escapeHtml(act.time)}</span>
+            <span>${escapeHtml(formatEventSchedule(act))}</span>
             <span aria-hidden="true">·</span>
             <span>${escapeHtml(act.location)}</span>
             <span aria-hidden="true">·</span>
             <span>${escapeHtml(act.category)}</span>
           </div>
           ${act.description ? `<p style="margin:2px 0 0; font-size:13px; color:var(--text-secondary);">${escapeHtml(act.description)}</p>` : ''}
+          ${
+            pixKeys.length > 0
+              ? `<div class="event-pix-list" aria-label="Chaves Pix para doação">
+                  ${pixKeys
+                    .map(
+                      (pk) => `
+                    <div class="event-pix-row">
+                      <div class="event-pix-info">
+                        <span class="event-pix-label">${escapeHtml(pk.label || 'Pix')}</span>
+                        <code class="event-pix-key">${escapeHtml(pk.key)}</code>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-outline btn-sm"
+                        style="min-height:30px; padding:2px 9px; font-size:12px;"
+                        data-action="copy-event-pix"
+                        data-key="${escapeHtml(pk.key)}"
+                        data-label="${escapeHtml(pk.label || 'Pix')}"
+                      >
+                        ${icon('copy', 12)}
+                        <span>Copiar chave</span>
+                      </button>
+                    </div>`
+                    )
+                    .join('')}
+                </div>`
+              : act.acceptsDonations
+                ? `<div class="event-pix-hint">${icon('wallet', 12)} <span>Aberto a doações via Pix — consulte a igreja ou edite para incluir as chaves.</span></div>`
+                : ''
+          }
         </div>
         ${
-          canManage
-            ? `<div class="row-wrap">
+          allowEdit
+            ? `<div class="row-wrap" style="gap:6px;">
+                <button type="button" class="btn btn-outline btn-sm" data-action="open-edit-event" data-id="${escapeHtml(act.id)}">
+                  ${icon('edit', 14)}
+                  <span>Editar</span>
+                </button>
                 <button type="button" class="btn btn-outline btn-sm" data-action="toggle-activity-status" data-id="${escapeHtml(act.id)}">
                   ${icon('check', 14)}
                   <span>${act.status === 'futura' ? 'Marcar realizada' : 'Reabrir'}</span>
@@ -951,9 +1030,9 @@ function renderActivitiesView(canManage = false) {
             : textContent
         }
         ${
-          isConfirming
+          isConfirming && allowEdit
             ? `<div class="inline-confirm">
-                <span>Remover esta atividade do calendário?</span>
+                <span>Remover este evento da agenda?</span>
                 <div class="row-wrap">
                   <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
                   <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>
@@ -969,7 +1048,17 @@ function renderActivitiesView(canManage = false) {
 
   return `
     <div class="page-header">
-      <h1 class="page-title">Atividades</h1>
+      <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
+        <h1 class="page-title">Atividades</h1>
+        ${
+          allowEdit
+            ? `<button type="button" class="btn btn-primary btn-sm" data-action="open-create-event">
+                ${icon('calendar', 14)}
+                <span>Criar evento</span>
+              </button>`
+            : ''
+        }
+      </div>
     </div>
 
     <section class="visit-info-card" aria-label="Horário de culto e endereço">
@@ -1025,73 +1114,11 @@ function renderActivitiesView(canManage = false) {
       </div>
     </details>
 
-    ${
-      canManage
-        ? `
-      <details class="collapsible" open>
-        <summary>
-          <div class="summary-left">
-            <span class="summary-title">${icon('plus', 16)} Nova atividade</span>
-          </div>
-          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
-        </summary>
-        <div class="collapsible-body">
-          <form id="form-activity" class="form-grid form-grid-2" style="padding-top:14px;">
-            <div class="field field-full">
-              <label class="label" for="act-title">Título da atividade</label>
-              <input class="input" id="act-title" name="title" required placeholder="Ex.: Culto de Oração" />
-            </div>
-            <div class="field">
-              <label class="label" for="act-date">Data</label>
-              <input class="input" id="act-date" name="date" type="date" required value="${escapeHtml(todayIso())}" />
-            </div>
-            <div class="field">
-              <label class="label" for="act-time">Horário</label>
-              <input class="input" id="act-time" name="time" required placeholder="Ex.: 19h30" />
-            </div>
-            <div class="field">
-              <label class="label" for="act-location">Local</label>
-              <input class="input" id="act-location" name="location" required placeholder="Ex.: Templo Principal" />
-            </div>
-            <div class="field">
-              <label class="label" for="act-category">Categoria</label>
-              <select class="select" id="act-category" name="category">
-                <option value="Culto">Culto</option>
-                <option value="Jovens">Jovens</option>
-                <option value="Liderança">Liderança</option>
-                <option value="Membresia">Membresia</option>
-                <option value="Evento">Evento</option>
-                <option value="Ação Social">Ação Social</option>
-              </select>
-            </div>
-            <div class="field field-full">
-              <label class="label" for="act-desc">Descrição (opcional)</label>
-              <textarea class="textarea" id="act-desc" name="description" placeholder="Informações úteis para membros e visitantes"></textarea>
-            </div>
-            <div class="field field-full">
-              <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:500;">
-                <input type="checkbox" name="isInspire" style="width:16px; height:16px; accent-color:var(--accent-blue);" />
-                <span>Marcar com tag Inspire (atividade jovem)</span>
-              </label>
-            </div>
-            <div class="field-full row-wrap">
-              <button type="submit" class="btn btn-primary">
-                ${icon('plus', 15)}
-                <span>Cadastrar atividade</span>
-              </button>
-            </div>
-          </form>
-        </div>
-      </details>
-    `
-        : ''
-    }
-
     <details class="collapsible" open>
       <summary>
         <div class="summary-left">
-          <span class="summary-title">${icon('calendar', 16)} Próximas atividades</span>
-          <span class="summary-sub">${upcoming.length} agendada(s)</span>
+          <span class="summary-title">${icon('calendar', 16)} Próximas atividades e eventos</span>
+          <span class="summary-sub">${upcoming.length} na agenda (${recurring.length} fixo(s))</span>
         </div>
         <span class="summary-chevron">${icon('chevronDown', 18)}</span>
       </summary>
@@ -1099,7 +1126,7 @@ function renderActivitiesView(canManage = false) {
         ${
           upcoming.length > 0
             ? `<div class="item-list">${upcoming.map(renderRow).join('')}</div>`
-            : `<div class="empty-state">${icon('calendar', 24)}<span>Nenhuma atividade futura cadastrada no momento.</span></div>`
+            : `<div class="empty-state">${icon('calendar', 24)}<span>Nenhum evento futuro cadastrado no momento.</span></div>`
         }
       </div>
     </details>
@@ -2741,6 +2768,73 @@ function renderPastoralBodyGrid() {
   `;
 }
 
+function getVisibleCellGuides() {
+  if (ui.role === 'visitante' || ui.role === 'membro') return [];
+  const all = Array.isArray(appState.cellGuides) ? [...appState.cellGuides] : [];
+  const lockedSector = getLockedSector();
+  const filtered =
+    (ui.role === 'lider' || ui.role === 'supervisor') && lockedSector
+      ? all.filter((g) => !g.targetSector || g.targetSector === lockedSector)
+      : all;
+  return filtered.sort((a, b) => {
+    const byWeek = String(b.weekDate || '').localeCompare(String(a.weekDate || ''));
+    if (byWeek !== 0) return byWeek;
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+  });
+}
+
+function renderCellGuideCard({ showManageHint = false } = {}) {
+  if (ui.role === 'visitante' || ui.role === 'membro') return '';
+  const guides = getVisibleCellGuides();
+  const latest = guides[0] || null;
+  const previousCount = Math.max(0, guides.length - 1);
+
+  if (!latest) {
+    if (!showManageHint) return '';
+    return `
+      <section class="cell-guide-card is-empty" aria-label="Roteiro da semana">
+        <div class="cell-guide-main">
+          <div class="cell-guide-eyebrow">
+            ${icon('fileText', 13)}
+            <span>Roteiro da semana</span>
+          </div>
+          <span class="cell-guide-empty-text">Nenhum roteiro publicado ainda. Use <strong>Publicar roteiro da semana</strong> para enviar o primeiro PDF.</span>
+        </div>
+      </section>
+    `;
+  }
+
+  return `
+    <div class="cell-guide-wrap">
+      <section class="cell-guide-card" aria-label="Roteiro da semana">
+        <div class="cell-guide-main">
+          <div class="cell-guide-eyebrow">
+            ${icon('fileText', 13)}
+            <span>Roteiro da semana</span>
+            ${latest.targetSector ? sectorBadge(latest.targetSector) : ''}
+          </div>
+          <strong class="cell-guide-title">${escapeHtml(latest.title)}</strong>
+          <span class="cell-guide-date">${icon('calendar', 12)} Semana de ${escapeHtml(formatDateBR(latest.weekDate))}</span>
+        </div>
+        <div class="cell-guide-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-guide-pdf" data-id="${escapeHtml(latest.id)}">
+            ${icon('download', 14)}
+            <span>Abrir PDF</span>
+          </button>
+        </div>
+      </section>
+      ${
+        previousCount > 0 || showManageHint
+          ? `<button type="button" class="cell-guide-history-link" data-action="open-guide-history">
+              ${icon('clock', 13)}
+              <span>${previousCount > 0 ? `Ver roteiros anteriores (${previousCount})` : 'Ver roteiros anteriores'}</span>
+            </button>`
+          : ''
+      }
+    </div>
+  `;
+}
+
 function renderLider() {
   if (ui.tab === 'atividades') return renderActivitiesView(false);
 
@@ -2779,6 +2873,8 @@ function renderLider() {
         </div>
       </div>
     </div>
+
+    ${renderCellGuideCard()}
 
     ${renderCellCard(currentCell, { showAlerts: true, showActions: false })}
 
@@ -3066,6 +3162,8 @@ function renderSupervisor() {
         ${renderDownloadMetricsButton('supervisor')}
       </div>
     </div>
+
+    ${renderCellGuideCard()}
 
     <section class="card">${sectorFilterBar}</section>
 
@@ -3515,6 +3613,10 @@ function renderLeadershipManagement() {
         <h1 class="page-title">Liderança e células</h1>
         <div class="row-wrap" style="gap:8px; align-items:center;">
           ${renderDownloadMetricsButton('pastor')}
+          <button type="button" class="btn btn-outline btn-sm" data-action="open-publish-guide">
+            ${icon('upload', 14)}
+            <span>Publicar roteiro da semana</span>
+          </button>
           <button type="button" class="btn btn-primary btn-sm" data-action="open-new-cell">
             ${icon('plus', 14)}
             <span>Nova célula</span>
@@ -3522,6 +3624,8 @@ function renderLeadershipManagement() {
         </div>
       </div>
     </div>
+
+    ${renderCellGuideCard({ showManageHint: true })}
 
     <details class="collapsible" open>
       <summary>
@@ -3732,7 +3836,7 @@ function renderLeadershipManagement() {
 }
 
 function renderAdmin() {
-  if (ui.tab === 'atividades') return renderActivitiesView(true);
+  if (ui.tab === 'atividades') return renderActivitiesView(false);
   if (ui.tab === 'membresia') return renderMembershipQueue(true);
   if (ui.tab === 'config' && isDeveloper()) return renderAdminConfig();
   return renderFinanceView(true);
@@ -3751,7 +3855,7 @@ function renderPastor() {
   if (ui.tab === 'membresia') return renderMembershipQueue(true);
   if (ui.tab === 'financeiro') return renderFinanceView(false);
   if (ui.tab === 'lideranca') return renderLeadershipManagement();
-  if (ui.tab === 'atividades') return renderActivitiesView(false);
+  if (ui.tab === 'atividades') return renderActivitiesView(true);
 
   const allAlerts = collectAllAlerts(appState.cells);
   const totalFixed = appState.cells.reduce((sum, c) => sum + Number(c.fixedMembers || 0), 0);
@@ -3885,8 +3989,44 @@ function closeModal() {
   ui.modal = null;
   ui.cropper = null;
   pendingModalReceiptFile = null;
+  pendingGuidePdfFile = null;
   const modalRoot = document.getElementById('modal-root');
   if (modalRoot) modalRoot.innerHTML = '';
+}
+
+function syncEventEditorDraftFromDom() {
+  if (ui.modal?.type !== 'event-editor') return;
+  const titleEl = document.getElementById('ev-title');
+  const weekdayEl = document.getElementById('ev-weekday');
+  const dateEl = document.getElementById('ev-date');
+  const timeEl = document.getElementById('ev-time');
+  const locationEl = document.getElementById('ev-location');
+  const categoryEl = document.getElementById('ev-category');
+  const badgeEl = document.getElementById('ev-badge');
+  const inspireEl = document.getElementById('ev-inspire');
+  const descEl = document.getElementById('ev-desc');
+
+  if (titleEl) ui.modal.title = titleEl.value;
+  if (weekdayEl) ui.modal.weekday = weekdayEl.value;
+  if (dateEl) ui.modal.date = dateEl.value;
+  if (timeEl) ui.modal.time = timeEl.value;
+  if (locationEl) ui.modal.location = locationEl.value;
+  if (categoryEl) ui.modal.category = categoryEl.value;
+  if (badgeEl) ui.modal.badgeStatus = badgeEl.value;
+  if (inspireEl) ui.modal.tag = inspireEl.checked ? 'Inspire' : '';
+  if (descEl) ui.modal.description = descEl.value;
+
+  const rowEls = document.querySelectorAll('[data-pix-row]');
+  if (rowEls.length > 0) {
+    ui.modal.pixKeys = Array.from(rowEls).map((row) => {
+      const labelEl = row.querySelector('[data-pix-field="label"]');
+      const keyEl = row.querySelector('[data-pix-field="key"]');
+      return {
+        label: labelEl ? labelEl.value : '',
+        key: keyEl ? keyEl.value : '',
+      };
+    });
+  }
 }
 
 function renderModal() {
@@ -4139,6 +4279,315 @@ function renderModal() {
               >
                 ${icon('check', 16)}
                 <span>${submitLabel}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'publish-cell-guide') {
+    const m = ui.modal;
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-guide">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-guide">Publicar roteiro da semana</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar" ${m.saving ? 'disabled' : ''}>${icon('x', 18)}</button>
+          </div>
+          <form id="form-cell-guide" class="stack-md">
+            <div class="field">
+              <label class="label" for="guide-title">Título curto *</label>
+              <input
+                class="input"
+                id="guide-title"
+                name="title"
+                type="text"
+                required
+                maxlength="100"
+                placeholder="Ex.: Aprofundando na Verdade — Estudo 04"
+                value="${escapeHtml(m.title || '')}"
+              />
+            </div>
+
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="guide-week">Semana de referência *</label>
+                <input
+                  class="input"
+                  id="guide-week"
+                  name="weekDate"
+                  type="date"
+                  required
+                  value="${escapeHtml(m.weekDate || todayIso())}"
+                />
+              </div>
+              <div class="field">
+                <label class="label" for="guide-sector">Setor (opcional)</label>
+                <select class="select" id="guide-sector" name="targetSector">
+                  <option value="" ${!m.targetSector ? 'selected' : ''}>Todos os setores</option>
+                  ${SECTORS.map(
+                    (sec) =>
+                      `<option value="${escapeHtml(sec)}" ${m.targetSector === sec ? 'selected' : ''}>Setor ${escapeHtml(sec)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="label">Arquivo PDF *</span>
+              <input
+                type="file"
+                id="guide-pdf-input"
+                class="file-input-hidden"
+                accept=".pdf,application/pdf"
+              />
+              <label for="guide-pdf-input" class="receipt-picker-btn ${m.fileName ? 'has-file' : ''}">
+                ${icon(m.fileName ? 'check' : 'upload', 18)}
+                <span>${m.fileName ? `Selecionado: ${escapeHtml(m.fileName)}` : 'Selecionar arquivo PDF'}</span>
+              </label>
+              <span class="field-hint">Armazenado com segurança no bucket privado <code>roteiros-celulas-pdf</code> (até 15 MB).</span>
+            </div>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal" ${m.saving ? 'disabled' : ''}>Cancelar</button>
+              <button type="submit" class="btn btn-primary" ${m.saving ? 'disabled' : ''}>
+                ${icon('upload', 15)}
+                <span>${m.saving ? 'Publicando...' : 'Publicar roteiro'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'cell-guide-history') {
+    const guides = getVisibleCellGuides();
+    const canDelete = canManageLeadership();
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop is-drawer" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-guide-hist">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-guide-hist">Roteiros anteriores</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          ${
+            guides.length > 0
+              ? `<div class="cell-guide-history-list">
+                  ${guides
+                    .map((g, idx) => {
+                      const isConfirming =
+                        ui.confirmDelete?.type === 'guide' && ui.confirmDelete?.id === g.id;
+                      return `
+                        <div class="cell-guide-history-row">
+                          <div class="cell-guide-history-info">
+                            <div class="row-wrap" style="gap:6px; align-items:center;">
+                              <strong style="font-size:14px; font-weight:600;">${escapeHtml(g.title)}</strong>
+                              ${idx === 0 ? `<span class="cell-guide-current-tag">Atual</span>` : ''}
+                              ${g.targetSector ? sectorBadge(g.targetSector) : ''}
+                            </div>
+                            <span class="meta-inline">Semana de ${escapeHtml(formatDateBR(g.weekDate))}</span>
+                          </div>
+                          <div class="row-wrap" style="gap:6px; align-items:center;">
+                            <button type="button" class="btn btn-outline btn-sm" data-action="open-guide-pdf" data-id="${escapeHtml(g.id)}">
+                              ${icon('download', 13)}
+                              <span>Abrir PDF</span>
+                            </button>
+                            ${
+                              canDelete
+                                ? isConfirming
+                                  ? `<button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                                     <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>`
+                                  : `<button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="guide" data-id="${escapeHtml(g.id)}" aria-label="Excluir roteiro">
+                                      ${icon('trash', 14)}
+                                    </button>`
+                                : ''
+                            }
+                          </div>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>`
+              : `<div class="empty-state">${icon('fileText', 24)}<span>Nenhum roteiro publicado até o momento.</span></div>`
+          }
+          <div class="row-wrap" style="justify-content:flex-end; padding-top:12px;">
+            <button type="button" class="btn btn-outline btn-sm" data-action="close-modal">Fechar</button>
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'event-editor') {
+    if (!canManageEvents()) {
+      closeModal();
+      return;
+    }
+    const m = ui.modal;
+    const isEdit = Boolean(m.id);
+    const pixRows = Array.isArray(m.pixKeys) ? m.pixKeys : [];
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-event">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-event">${isEdit ? 'Editar evento' : 'Criar evento'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-event" class="stack-md">
+            <div class="field">
+              <label class="label" for="ev-title">Título do evento *</label>
+              <input class="input" id="ev-title" name="title" required value="${escapeHtml(m.title || '')}" placeholder="Ex.: 2ª Expedição ao Marajó" />
+            </div>
+
+            <div class="field">
+              <span class="label">Tipo de evento</span>
+              <div class="segmented" role="tablist" aria-label="Escolher evento fixo ou singular">
+                <button type="button" class="seg-btn ${m.isRecurring ? 'is-active' : ''}" data-action="set-event-recurring" data-value="1">
+                  Evento fixo (recorrente)
+                </button>
+                <button type="button" class="seg-btn ${!m.isRecurring ? 'is-active' : ''}" data-action="set-event-recurring" data-value="0">
+                  Evento singular (data única)
+                </button>
+              </div>
+            </div>
+
+            <div class="form-grid form-grid-2">
+              ${
+                m.isRecurring
+                  ? `<div class="field">
+                      <label class="label" for="ev-weekday">Dia da semana *</label>
+                      <select class="select" id="ev-weekday" name="weekday" required>
+                        ${WEEKDAY_OPTIONS.map(
+                          (day) => `<option value="${escapeHtml(day)}" ${m.weekday === day ? 'selected' : ''}>${escapeHtml(day)}</option>`
+                        ).join('')}
+                      </select>
+                    </div>`
+                  : `<div class="field">
+                      <label class="label" for="ev-date">Data *</label>
+                      <input class="input" id="ev-date" name="date" type="date" required value="${escapeHtml(m.date || todayIso())}" />
+                    </div>`
+              }
+              <div class="field">
+                <label class="label" for="ev-time">Horário</label>
+                <input class="input" id="ev-time" name="time" value="${escapeHtml(m.time || '')}" placeholder="Ex.: 18h30" />
+              </div>
+            </div>
+
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="ev-location">Local *</label>
+                <input class="input" id="ev-location" name="location" required value="${escapeHtml(m.location || '')}" placeholder="Ex.: Templo IBVE" />
+              </div>
+              <div class="field">
+                <label class="label" for="ev-category">Categoria</label>
+                <select class="select" id="ev-category" name="category">
+                  ${['Culto', 'Missões', 'Células', 'Retiro / Encontro', 'Jovens', 'Membresia', 'Comunhão', 'Evento', 'Ação Social']
+                    .map((cat) => `<option value="${escapeHtml(cat)}" ${m.category === cat ? 'selected' : ''}>${escapeHtml(cat)}</option>`)
+                    .join('')}
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="ev-badge">Badge de status</label>
+                <select class="select" id="ev-badge" name="badgeStatus">
+                  ${EVENT_BADGE_OPTIONS.map(
+                    (opt) => `<option value="${escapeHtml(opt.id)}" ${m.badgeStatus === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="field" style="justify-content:flex-end;">
+                <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; font-weight:500; min-height:42px;">
+                  <input type="checkbox" id="ev-inspire" name="isInspire" ${m.tag === 'Inspire' ? 'checked' : ''} style="width:16px; height:16px; accent-color:#1700B8;" />
+                  <span>Tag Inspire (jovens)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="label" for="ev-desc">Descrição (opcional)</label>
+              <textarea class="textarea" id="ev-desc" name="description" placeholder="Informações úteis para membros e visitantes">${escapeHtml(m.description || '')}</textarea>
+            </div>
+
+            <div class="event-donations-box">
+              <div class="row-between" style="gap:12px; align-items:center;">
+                <div>
+                  <strong style="font-size:13px; color:var(--text-primary); display:block;">Aceita doações via Pix</strong>
+                  <span class="field-hint" style="margin:0;">Exibe botão de copiar chave no card do evento.</span>
+                </div>
+                <button
+                  type="button"
+                  class="switch-btn ${m.acceptsDonations ? 'is-on' : ''}"
+                  role="switch"
+                  aria-checked="${m.acceptsDonations ? 'true' : 'false'}"
+                  aria-label="Aceita doações via Pix"
+                  data-action="toggle-event-donations"
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              ${
+                m.acceptsDonations
+                  ? `<div class="stack-sm" style="padding-top:10px; border-top:1px solid var(--border-hairline);">
+                      ${pixRows
+                        .map(
+                          (pk, idx) => `
+                        <div class="event-pix-editor-row" data-pix-row="${idx}">
+                          <input
+                            class="input"
+                            type="text"
+                            data-pix-field="label"
+                            data-pix-index="${idx}"
+                            placeholder="Rótulo curto (ex.: Missões)"
+                            value="${escapeHtml(pk.label || '')}"
+                            aria-label="Rótulo da chave Pix ${idx + 1}"
+                          />
+                          <input
+                            class="input mono"
+                            type="text"
+                            data-pix-field="key"
+                            data-pix-index="${idx}"
+                            placeholder="Chave Pix"
+                            value="${escapeHtml(pk.key || '')}"
+                            aria-label="Chave Pix ${idx + 1}"
+                          />
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            style="padding:4px 8px;"
+                            data-action="remove-event-pix-row"
+                            data-index="${idx}"
+                            aria-label="Remover chave Pix ${idx + 1}"
+                          >
+                            ${icon('trash', 14)}
+                          </button>
+                        </div>`
+                        )
+                        .join('')}
+                      <div>
+                        <button type="button" class="btn btn-outline btn-sm" data-action="add-event-pix-row">
+                          ${icon('wallet', 14)}
+                          <span>Adicionar chave Pix</span>
+                        </button>
+                      </div>
+                    </div>`
+                  : ''
+              }
+            </div>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="submit" class="btn btn-primary">
+                ${icon('check', 15)}
+                <span>${isEdit ? 'Salvar evento' : 'Criar evento'}</span>
               </button>
             </div>
           </form>
@@ -5022,6 +5471,53 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'open-publish-guide') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem publicar roteiros.', 'error');
+      return;
+    }
+    pendingGuidePdfFile = null;
+    ui.modal = {
+      type: 'publish-cell-guide',
+      title: '',
+      weekDate: todayIso(),
+      targetSector: '',
+      fileName: '',
+      saving: false,
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-guide-history') {
+    if (ui.role === 'visitante' || ui.role === 'membro') return;
+    ui.confirmDelete = null;
+    ui.modal = { type: 'cell-guide-history' };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-guide-pdf') {
+    if (ui.role === 'visitante' || ui.role === 'membro') return;
+    const guide = (appState.cellGuides || []).find((g) => g.id === target.dataset.id);
+    if (!guide) return;
+    if (!ui.authUser) {
+      showToast('Faça login para abrir o roteiro no bucket privado roteiros-celulas-pdf.', 'error');
+      return;
+    }
+    if (!guide.storagePath) {
+      showToast('Arquivo PDF ainda não disponível no armazenamento.', 'error');
+      return;
+    }
+    const signed = await getRoteiroCelulaSignedUrl(guide.storagePath, 300);
+    if (signed.ok && signed.signedUrl) {
+      downloadReceiptPdf(signed.signedUrl, guide.fileName || `${guide.id}.pdf`);
+      return;
+    }
+    showToast(signed.error || 'Não foi possível gerar link assinado para o PDF.', 'error');
+    return;
+  }
+
   if (action === 'new-scenario') {
     const sources = {};
     for (const src of appState.financeSources || DEFAULT_INCOME_SOURCES) {
@@ -5153,19 +5649,127 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'copy-event-pix') {
+    const key = target.dataset.key || '';
+    const label = target.dataset.label || 'Pix';
+    if (key) copyText(key, `Chave Pix (${label}) copiada.`);
+    return;
+  }
+
+  if (action === 'open-create-event') {
+    if (!canManageEvents()) {
+      showToast('Apenas Pastores e Desenvolvedores podem criar eventos.', 'error');
+      return;
+    }
+    ui.modal = {
+      type: 'event-editor',
+      id: null,
+      title: '',
+      isRecurring: false,
+      weekday: 'Domingo',
+      date: todayIso(),
+      time: '18h30',
+      location: 'Templo IBVE',
+      category: 'Evento',
+      tag: '',
+      badgeStatus: 'em_breve',
+      description: '',
+      acceptsDonations: false,
+      pixKeys: [{ label: '', key: '' }],
+      status: 'futura',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-edit-event') {
+    if (!canManageEvents()) {
+      showToast('Apenas Pastores e Desenvolvedores podem editar eventos.', 'error');
+      return;
+    }
+    const act = appState.activities.find((a) => a.id === target.dataset.id);
+    if (!act) return;
+    ui.modal = {
+      type: 'event-editor',
+      id: act.id,
+      title: act.title || '',
+      isRecurring: Boolean(act.isRecurring),
+      weekday: act.weekday || 'Domingo',
+      date: act.date || todayIso(),
+      time: act.time || '',
+      location: act.location || '',
+      category: act.category || 'Evento',
+      tag: act.tag || '',
+      badgeStatus: act.badgeStatus || '',
+      description: act.description || '',
+      acceptsDonations: Boolean(act.acceptsDonations),
+      pixKeys:
+        Array.isArray(act.pixKeys) && act.pixKeys.length > 0
+          ? act.pixKeys.map((p) => ({ label: p.label || '', key: p.key || '' }))
+          : [{ label: '', key: '' }],
+      status: act.status || 'futura',
+      imageUrl: act.imageUrl || '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'set-event-recurring' && ui.modal?.type === 'event-editor') {
+    syncEventEditorDraftFromDom();
+    ui.modal.isRecurring = target.dataset.value === '1';
+    renderModal();
+    return;
+  }
+
+  if (action === 'toggle-event-donations' && ui.modal?.type === 'event-editor') {
+    syncEventEditorDraftFromDom();
+    ui.modal.acceptsDonations = !ui.modal.acceptsDonations;
+    if (ui.modal.acceptsDonations && (!Array.isArray(ui.modal.pixKeys) || ui.modal.pixKeys.length === 0)) {
+      ui.modal.pixKeys = [{ label: '', key: '' }];
+    }
+    renderModal();
+    return;
+  }
+
+  if (action === 'add-event-pix-row' && ui.modal?.type === 'event-editor') {
+    syncEventEditorDraftFromDom();
+    ui.modal.pixKeys = [...(ui.modal.pixKeys || []), { label: '', key: '' }];
+    renderModal();
+    return;
+  }
+
+  if (action === 'remove-event-pix-row' && ui.modal?.type === 'event-editor') {
+    syncEventEditorDraftFromDom();
+    const idx = Number(target.dataset.index);
+    const next = (ui.modal.pixKeys || []).filter((_, i) => i !== idx);
+    ui.modal.pixKeys = next.length > 0 ? next : [{ label: '', key: '' }];
+    renderModal();
+    return;
+  }
+
   if (action === 'toggle-activity-status') {
+    if (!canManageEvents()) {
+      showToast('Apenas Pastores e Desenvolvedores podem alterar eventos.', 'error');
+      return;
+    }
     const id = target.dataset.id;
     let updatedAct = null;
     const activities = appState.activities.map((a) => {
       if (a.id === id) {
-        updatedAct = { ...a, status: a.status === 'futura' ? 'realizada' : 'futura' };
+        updatedAct = {
+          ...a,
+          status: a.status === 'futura' ? 'realizada' : 'futura',
+          badgeStatus: a.status === 'futura' ? 'encerrado' : (a.badgeStatus === 'encerrado' ? 'em_breve' : a.badgeStatus),
+        };
         return updatedAct;
       }
       return a;
     });
     persist({ ...appState, activities });
-    if (ui.authUser && updatedAct) notifyRemoteResult(await upsertAtividade(updatedAct));
-    showToast('Status da atividade atualizado.', 'success');
+    if (ui.authUser && updatedAct) {
+      notifyRemoteResult(await upsertEvento(updatedAct, getActiveScope().baseRole));
+    }
+    showToast('Status do evento atualizado.', 'success');
     renderApp();
     return;
   }
@@ -5195,12 +5799,16 @@ async function handleClick(event) {
       if (ui.authUser) notifyRemoteResult(await deleteLancamentoFinanceiro(pending.id));
       showToast('Lançamento financeiro removido.', 'success');
     } else if (pending.type === 'act') {
+      if (!canManageEvents()) {
+        showToast('Apenas Pastores e Desenvolvedores podem remover eventos.', 'error');
+        return;
+      }
       persist({
         ...appState,
         activities: appState.activities.filter((a) => a.id !== pending.id),
       });
-      if (ui.authUser) notifyRemoteResult(await deleteAtividade(pending.id));
-      showToast('Atividade removida.', 'success');
+      if (ui.authUser) notifyRemoteResult(await deleteEvento(pending.id, getActiveScope().baseRole));
+      showToast('Evento removido.', 'success');
     } else if (pending.type === 'cell') {
       if (!canManageLeadership()) return;
       persist({
@@ -5230,6 +5838,23 @@ async function handleClick(event) {
         cellPrayerRequests: (appState.cellPrayerRequests || []).filter((p) => p.id !== pending.id),
       });
       showToast('Pedido de oração removido.', 'success');
+    } else if (pending.type === 'guide') {
+      if (!canManageLeadership()) {
+        showToast('Apenas Pastores e Desenvolvedores podem excluir roteiros.', 'error');
+        return;
+      }
+      const targetGuide = (appState.cellGuides || []).find((g) => g.id === pending.id);
+      persist({
+        ...appState,
+        cellGuides: (appState.cellGuides || []).filter((g) => g.id !== pending.id),
+      });
+      if (ui.authUser && targetGuide) {
+        notifyRemoteResult(
+          await deleteRoteiroCelula(targetGuide.id, targetGuide.storagePath, getActiveScope().baseRole)
+        );
+      }
+      showToast('Roteiro removido.', 'success');
+      if (ui.modal?.type === 'cell-guide-history') renderModal();
     } else if (pending.type === 'reset') {
       appState = resetToSeed();
       ui.leaderCellId = appState.cells[0]?.id || '';
@@ -5684,6 +6309,32 @@ async function handleChange(event) {
   if (el.id === 'guided-receipt' && el.files && el.files[0] && ui.modal?.type === 'finance-entry') {
     pendingModalReceiptFile = el.files[0];
     ui.modal.receiptName = el.files[0].name;
+    renderModal();
+    return;
+  }
+
+  if (el.id === 'guide-pdf-input' && el.files && el.files[0] && ui.modal?.type === 'publish-cell-guide') {
+    const file = el.files[0];
+    const mime = String(file.type || '').toLowerCase();
+    const ext = String(file.name || '').toLowerCase().split('.').pop() || '';
+    if (mime !== 'application/pdf' && ext !== 'pdf') {
+      showToast('Selecione um arquivo PDF válido.', 'error');
+      el.value = '';
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      showToast('O PDF excede o limite de 15 MB.', 'error');
+      el.value = '';
+      return;
+    }
+    const titleInput = document.getElementById('guide-title');
+    const weekInput = document.getElementById('guide-week');
+    const sectorInput = document.getElementById('guide-sector');
+    if (titleInput) ui.modal.title = titleInput.value;
+    if (weekInput) ui.modal.weekDate = weekInput.value;
+    if (sectorInput) ui.modal.targetSector = sectorInput.value;
+    pendingGuidePdfFile = file;
+    ui.modal.fileName = file.name;
     renderModal();
     return;
   }
@@ -6433,25 +7084,55 @@ async function handleSubmit(event) {
     return;
   }
 
-  if (form.id === 'form-activity') {
+  if (form.id === 'form-event' && ui.modal?.type === 'event-editor') {
     event.preventDefault();
-    const data = new FormData(form);
-    const isInspire = Boolean(data.get('isInspire'));
-    const act = {
-      id: generateId('act'),
-      title: String(data.get('title') || '').trim(),
-      date: String(data.get('date') || todayIso()),
-      time: String(data.get('time') || '').trim(),
-      location: String(data.get('location') || '').trim(),
-      category: String(data.get('category') || 'Culto'),
-      tag: isInspire ? 'Inspire' : '',
-      status: 'futura',
-      description: String(data.get('description') || '').trim(),
-      imageUrl: isInspire ? EDITORIAL_IMAGES.fellowship : EDITORIAL_IMAGES.worshipHall,
+    if (!canManageEvents()) {
+      showToast('Apenas Pastores e Desenvolvedores podem salvar eventos.', 'error');
+      return;
+    }
+    syncEventEditorDraftFromDom();
+    const m = ui.modal;
+    const title = String(m.title || '').trim();
+    const location = String(m.location || '').trim();
+    if (!title || !location) {
+      showToast('Preencha título e local do evento.', 'error');
+      return;
+    }
+    const cleanPixKeys = m.acceptsDonations
+      ? (m.pixKeys || [])
+          .filter((p) => String(p.key || '').trim())
+          .map((p) => ({
+            label: String(p.label || 'Pix').trim() || 'Pix',
+            key: String(p.key || '').trim(),
+          }))
+      : [];
+    const isEdit = Boolean(m.id);
+    const saved = {
+      id: isEdit ? m.id : generateId('act'),
+      title,
+      isRecurring: Boolean(m.isRecurring),
+      weekday: m.isRecurring ? m.weekday || 'Domingo' : '',
+      date: m.isRecurring ? '' : m.date || todayIso(),
+      time: String(m.time || '').trim() || '—',
+      location,
+      category: String(m.category || 'Evento'),
+      tag: m.tag === 'Inspire' ? 'Inspire' : '',
+      status: isEdit ? m.status || 'futura' : 'futura',
+      badgeStatus: m.badgeStatus || '',
+      acceptsDonations: Boolean(m.acceptsDonations),
+      pixKeys: cleanPixKeys,
+      description: String(m.description || '').trim(),
+      imageUrl: m.imageUrl || (m.tag === 'Inspire' ? EDITORIAL_IMAGES.fellowship : EDITORIAL_IMAGES.worshipHall),
     };
-    persist({ ...appState, activities: [act, ...appState.activities] });
-    if (ui.authUser) notifyRemoteResult(await upsertAtividade(act));
-    showToast('Atividade cadastrada.', 'success');
+    const nextActivities = isEdit
+      ? appState.activities.map((a) => (a.id === saved.id ? saved : a))
+      : [saved, ...appState.activities];
+    persist({ ...appState, activities: nextActivities });
+    if (ui.authUser) {
+      notifyRemoteResult(await upsertEvento(saved, getActiveScope().baseRole));
+    }
+    closeModal();
+    showToast(isEdit ? 'Evento atualizado.' : 'Evento criado.', 'success');
     renderApp();
     return;
   }
@@ -6563,6 +7244,72 @@ async function handleSubmit(event) {
       cellPrayerRequests: [newPrayer, ...(appState.cellPrayerRequests || [])],
     });
     showToast('Pedido de oração adicionado.', 'success');
+    renderApp();
+    return;
+  }
+
+  if (form.id === 'form-cell-guide' && ui.modal?.type === 'publish-cell-guide') {
+    event.preventDefault();
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem publicar roteiros.', 'error');
+      return;
+    }
+    const data = new FormData(form);
+    const title = String(data.get('title') || '').trim();
+    const weekDate = String(data.get('weekDate') || '').trim() || todayIso();
+    const rawSector = String(data.get('targetSector') || '').trim();
+    const targetSector = SECTORS.includes(rawSector) ? rawSector : null;
+
+    if (!title) {
+      showToast('Informe o título curto do roteiro.', 'error');
+      return;
+    }
+    if (!pendingGuidePdfFile) {
+      showToast('Selecione o arquivo PDF do roteiro.', 'error');
+      return;
+    }
+
+    ui.modal.title = title;
+    ui.modal.weekDate = weekDate;
+    ui.modal.targetSector = targetSector || '';
+    ui.modal.saving = true;
+    renderModal();
+
+    const guideId = generateId('rot');
+    const year = weekDate.slice(0, 4) || String(new Date().getFullYear());
+    let storagePath = `${year}/${guideId}.pdf`;
+    const baseRole = getActiveScope().baseRole;
+
+    if (ui.authUser) {
+      const uploadRes = await uploadRoteiroCelulaPdf(pendingGuidePdfFile, weekDate, guideId, baseRole);
+      if (!uploadRes.ok) {
+        ui.modal.saving = false;
+        renderModal();
+        showToast(uploadRes.error || 'Não foi possível enviar o PDF para roteiros-celulas-pdf.', 'error');
+        return;
+      }
+      storagePath = uploadRes.storagePath;
+    }
+
+    const newGuide = {
+      id: guideId,
+      title,
+      weekDate,
+      storagePath,
+      targetSector,
+      fileName: pendingGuidePdfFile.name || `${guideId}.pdf`,
+      createdAt: new Date().toISOString(),
+    };
+
+    persist({
+      ...appState,
+      cellGuides: [newGuide, ...(appState.cellGuides || [])],
+    });
+    if (ui.authUser) {
+      notifyRemoteResult(await upsertRoteiroCelula(newGuide, baseRole));
+    }
+    closeModal();
+    showToast('Roteiro da semana publicado.', 'success');
     renderApp();
     return;
   }
