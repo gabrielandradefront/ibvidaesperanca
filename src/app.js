@@ -717,7 +717,13 @@ async function syncFromSupabase(silent = false) {
       ...(res.patch.expenseCategories ? { expenseCategories: res.patch.expenseCategories } : {}),
       ...(res.patch.financeTransactions ? { financeTransactions: res.patch.financeTransactions } : {}),
       ...(res.patch.financeScenarios ? { financeScenarios: res.patch.financeScenarios } : {}),
-      ...(res.patch.membershipRequests ? { membershipRequests: res.patch.membershipRequests } : {}),
+      ...(res.patch.membershipRequests
+        ? {
+            membershipRequests: res.patch.membershipRequests.filter(
+              (r) => r && !/^mem_\d+$/i.test(String(r.id || ''))
+            ),
+          }
+        : {}),
       ...(res.patch.emailPermissions ? { emailPermissions: res.patch.emailPermissions } : {}),
       ...(res.patch.carouselMedia ? { carouselMedia: res.patch.carouselMedia } : {}),
       church: nextChurch,
@@ -1423,6 +1429,7 @@ function renderMembershipQueue(canDecide = true) {
 
   const counts = {
     todas: baseSource.length,
+    ativos: baseSource.filter((r) => r.status !== 'recusada').length,
     pendente: baseSource.filter((r) => r.status === 'pendente').length,
     aprovada: baseSource.filter((r) => r.status === 'aprovada').length,
     recusada: baseSource.filter((r) => r.status === 'recusada').length,
@@ -1432,7 +1439,9 @@ function renderMembershipQueue(canDecide = true) {
   const query = String(ui.membershipSearch || '').trim().toLowerCase();
 
   let list = baseSource;
-  if (ui.membershipFilter !== 'todas') {
+  if (ui.membershipFilter === 'todas') {
+    list = list.filter((r) => r.status !== 'recusada');
+  } else {
     list = list.filter((r) => r.status === ui.membershipFilter);
   }
   if (effectiveSector !== 'Todos') {
@@ -1491,10 +1500,10 @@ function renderMembershipQueue(canDecide = true) {
   ];
 
   const statusOptions = [
-    { id: 'todas', label: 'Todos' },
+    { id: 'todas', label: 'Ativos' },
     { id: 'aprovada', label: 'Aprovado' },
     { id: 'pendente', label: 'Pendente' },
-    { id: 'recusada', label: 'Recusado' },
+    { id: 'recusada', label: 'Recusadas' },
   ];
 
   const statusLabel = {
@@ -1502,6 +1511,10 @@ function renderMembershipQueue(canDecide = true) {
     aprovada: 'Aprovada',
     recusada: 'Recusada',
   };
+
+  const rejectedRecords = baseSource
+    .filter((r) => r.status === 'recusada')
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 
   return `
     <div class="page-header">
@@ -1515,8 +1528,8 @@ function renderMembershipQueue(canDecide = true) {
 
     <div class="stats-grid stats-grid-4">
       <div class="stat-card">
-        <span class="stat-label">Total de registros</span>
-        <span class="stat-value">${counts.todas}</span>
+        <span class="stat-label">Pendentes e aprovadas</span>
+        <span class="stat-value">${counts.ativos}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Pendentes</span>
@@ -1535,7 +1548,7 @@ function renderMembershipQueue(canDecide = true) {
     <section class="card stack-md">
       <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
         <div class="meta-inline">
-          <span>${ui.membershipListOpen ? `${filtered.length} registro(s) exibido(s)` : `${counts.todas} registro(s) · Lista recolhida`}</span>
+          <span>${ui.membershipListOpen ? `${filtered.length} registro(s) exibido(s)` : `${ui.membershipFilter === 'recusada' ? counts.recusada : counts.ativos} registro(s) · Lista recolhida`}</span>
         </div>
         <button type="button" class="btn ${ui.membershipListOpen ? 'btn-outline' : 'btn-primary'} btn-sm" data-action="toggle-membership-list">
           ${icon(ui.membershipListOpen ? 'chevronDown' : 'users', 15)}
@@ -1752,6 +1765,59 @@ function renderMembershipQueue(canDecide = true) {
           : ''
       }
     </section>
+
+    ${
+      ui.membershipFilter !== 'recusada' && rejectedRecords.length > 0
+        ? `
+      <details class="collapsible">
+        <summary>
+          <div class="summary-left">
+            <span class="summary-title">${icon('clipboard', 16)} Histórico de recusadas</span>
+            <span class="summary-sub">${rejectedRecords.length} solicitação(ões) arquivada(s) fora da lista principal</span>
+          </div>
+          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+        </summary>
+        <div class="collapsible-body stack-sm" style="padding-top:12px;">
+          <div class="item-list">
+            ${rejectedRecords
+              .map(
+                (req) => `
+              <div class="item-row">
+                <div class="row-between">
+                  <div>
+                    <strong style="font-size:14px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
+                    <div class="meta-inline">
+                      <span>${escapeHtml(req.reason)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Enviada em ${escapeHtml(formatDateBR(req.createdAt))}</span>
+                    </div>
+                  </div>
+                  <span class="status-text status-recusada">Recusada</span>
+                </div>
+                <div class="stack-sm" style="gap:3px; font-size:12px; color:var(--text-secondary);">
+                  ${req.phone || req.email ? `<div>Contato: ${escapeHtml(req.phone || '—')}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>` : ''}
+                  ${req.decisionNote ? `<div style="color:var(--text-primary);">Parecer: ${escapeHtml(req.decisionNote)}</div>` : ''}
+                </div>
+                ${
+                  canDecide && !req.isFromProfile
+                    ? `<div class="row-wrap" style="padding-top:4px;">
+                        <button type="button" class="btn btn-green btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="aprovada">
+                          ${icon('check', 14)}
+                          <span>Aprovar</span>
+                        </button>
+                      </div>`
+                    : ''
+                }
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      </details>
+    `
+        : ''
+    }
   `;
 }
 
@@ -7734,6 +7800,21 @@ async function handleSubmit(event) {
     };
     persist({ ...appState, membershipRequests: [req, ...appState.membershipRequests] });
     const remoteRes = await insertSolicitacaoMembro(req);
+    if (remoteRes?.ok && remoteRes.row?.id && String(remoteRes.row.id) !== req.id) {
+      const syncedReq = {
+        ...req,
+        id: String(remoteRes.row.id),
+        createdAt: remoteRes.row.created_at
+          ? String(remoteRes.row.created_at).slice(0, 10)
+          : req.createdAt,
+      };
+      persist({
+        ...appState,
+        membershipRequests: (appState.membershipRequests || []).map((r) =>
+          r.id === req.id ? syncedReq : r
+        ),
+      });
+    }
     if (ui.authUser) notifyRemoteResult(remoteRes);
     form.reset();
     showToast('Solicitação de membresia enviada com sucesso.', 'success');

@@ -131,7 +131,12 @@ function isUuid(value) {
 async function executeQueuedOperation(client, item) {
   const ref = client.from(item.table);
 
-  if (item.table === 'roteiros_celulas' || item.table === 'carrossel_midias') {
+  if (
+    item.table === 'roteiros_celulas' ||
+    item.table === 'carrossel_midias' ||
+    item.table === 'solicitacoes_membro' ||
+    item.table === 'perfis_acesso'
+  ) {
     const cleanPayload =
       item.payload && typeof item.payload === 'object' ? { ...item.payload } : null;
     if (cleanPayload && 'id' in cleanPayload && !isUuid(cleanPayload.id)) {
@@ -146,13 +151,16 @@ async function executeQueuedOperation(client, item) {
         return ref.upsert(cleanPayload);
       }
       const sp = cleanPayload.storage_path;
-      if (sp) {
+      if (sp && (item.table === 'roteiros_celulas' || item.table === 'carrossel_midias')) {
         const lookup = await ref.select('id').eq('storage_path', sp).limit(1);
         if (lookup?.error) return lookup;
         const existingId = lookup?.data?.[0]?.id;
         if (isUuid(existingId)) {
           return ref.update(cleanPayload).eq('id', existingId);
         }
+      }
+      if (item.options) {
+        return ref.upsert(cleanPayload, item.options);
       }
       return ref.insert(cleanPayload);
     }
@@ -1180,11 +1188,14 @@ export async function upsertPerfilAcesso(perfil, activeBaseRole) {
   if (perfil.nome !== undefined && String(perfil.nome).trim() !== '') {
     payload.nome = String(perfil.nome).trim();
   }
-  if (perfil.user_id && UUID_RE.test(String(perfil.user_id))) {
-    payload.user_id = String(perfil.user_id);
+  if (perfil.user_id && isUuid(perfil.user_id)) {
+    payload.user_id = String(perfil.user_id).trim();
   }
-  if (perfil.id && UUID_RE.test(String(perfil.id))) {
-    payload.id = String(perfil.id);
+  if (perfil.id && isUuid(perfil.id)) {
+    payload.id = String(perfil.id).trim();
+  }
+  if (!email) {
+    return { ok: false, error: 'E-mail inválido para salvar perfil.' };
   }
   return safeWrite(
     'perfis_acesso',
@@ -1194,9 +1205,13 @@ export async function upsertPerfilAcesso(perfil, activeBaseRole) {
 }
 
 export async function deletePerfilAcesso(idOrEmail) {
-  const isEmail = String(idOrEmail || '').includes('@');
+  const raw = String(idOrEmail || '').trim();
+  const isEmail = raw.includes('@');
+  if (!isEmail && !isUuid(raw)) {
+    return { ok: true, localOnly: true };
+  }
   const matchColumn = isEmail ? 'email' : 'id';
-  const matchValue = isEmail ? String(idOrEmail).toLowerCase() : idOrEmail;
+  const matchValue = isEmail ? raw.toLowerCase() : raw;
   return safeWrite(
     'perfis_acesso',
     (client) => client.from('perfis_acesso').delete().eq(matchColumn, matchValue),
@@ -1272,33 +1287,70 @@ export async function deleteInspireAula(id) {
 }
 
 export async function insertSolicitacaoMembro(req) {
+  const hasUuidId = isUuid(req?.id);
   const payload = {
-    id: req.id,
-    nome_completo: req.fullName,
-    telefone: req.phone,
-    email: req.email || null,
-    motivo: req.reason,
-    igreja_origem: req.originChurch || null,
-    celula_interesse: req.cellInterest || null,
-    observacoes: req.notes || null,
-    status: req.status || 'pendente',
+    ...(hasUuidId ? { id: String(req.id).trim() } : {}),
+    nome_completo: String(req?.fullName || '').trim(),
+    telefone: String(req?.phone || '').trim(),
+    email: String(req?.email || '').trim().toLowerCase() || null,
+    motivo: req?.reason || '',
+    igreja_origem: String(req?.originChurch || '').trim() || null,
+    celula_interesse: String(req?.cellInterest || '').trim() || null,
+    observacoes: String(req?.notes || '').trim() || null,
+    status: req?.status || 'pendente',
   };
-  return safeWrite(
-    'solicitacoes_membro',
-    (client) => client.from('solicitacoes_membro').insert(payload),
-    { table: 'solicitacoes_membro', action: 'insert', payload, key: payload.id }
-  );
+  const queueKey = hasUuidId ? payload.id : `${payload.email || payload.nome_completo}-${Date.now()}`;
+  const client = await getSupabaseClient();
+  if (!client) {
+    enqueueOfflineWrite({ table: 'solicitacoes_membro', action: 'insert', payload, key: queueKey });
+    return { ok: false, offline: true, queued: true, error: 'Offline.' };
+  }
+  try {
+    const { data, error } = await client
+      .from('solicitacoes_membro')
+      .insert(payload)
+      .select('*')
+      .maybeSingle();
+    if (error) {
+      const offline = isNetworkError(error.message);
+      if (offline) {
+        enqueueOfflineWrite({ table: 'solicitacoes_membro', action: 'insert', payload, key: queueKey });
+      }
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: error.message };
+      return { ok: false, offline, queued: offline, error: error.message };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    return { ok: true, offline: false, row: data || null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro ao enviar solicitação.';
+    const offline = isNetworkError(msg);
+    if (offline) {
+      enqueueOfflineWrite({ table: 'solicitacoes_membro', action: 'insert', payload, key: queueKey });
+    }
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, queued: offline, error: msg };
+  }
 }
 
 export async function updateSolicitacaoMembro(id, patch) {
+  const cleanId = String(id || '').trim();
+  // Nunca envia IDs locais/mockados (ex.: mem_01) para coluna UUID no Supabase
+  if (!isUuid(cleanId)) {
+    return { ok: true, localOnly: true };
+  }
   const payload = {
     status: patch.status,
     parecer: patch.decisionNote || '',
   };
   return safeWrite(
     'solicitacoes_membro',
-    (client) => client.from('solicitacoes_membro').update(payload).eq('id', id),
-    { table: 'solicitacoes_membro', action: 'update', payload, matchColumn: 'id', matchValue: id, key: id }
+    (client) => client.from('solicitacoes_membro').update(payload).eq('id', cleanId),
+    { table: 'solicitacoes_membro', action: 'update', payload, matchColumn: 'id', matchValue: cleanId, key: cleanId }
   );
 }
 
