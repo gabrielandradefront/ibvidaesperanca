@@ -25,6 +25,9 @@ import {
   saveState,
   resetToSeed,
   generateId,
+  isUuid,
+  sanitizeUuidOrNull,
+  generateUuid,
   getSortedMeetings,
   getCellSummary,
   collectAllAlerts,
@@ -877,9 +880,15 @@ async function syncFromSupabase(silent = false) {
       ...(res.patch.inspireSchoolYoutubeUrl !== undefined ? { youtubeUrl: res.patch.inspireSchoolYoutubeUrl } : {}),
       ...(res.patch.inspireTracks ? { tracks: res.patch.inspireTracks } : {}),
     };
+    const cleanedCells = res.patch.cells
+      ? res.patch.cells.filter((c) => c && !String(c.id || '').trim().toLowerCase().startsWith('cel_'))
+      : (appState.cells || []).filter((c) => c && !String(c.id || '').trim().toLowerCase().startsWith('cel_'));
+    if (ui.leaderCellId && String(ui.leaderCellId).trim().toLowerCase().startsWith('cel_')) {
+      ui.leaderCellId = cleanedCells[0]?.id || '';
+    }
     persist({
       ...appState,
-      ...(res.patch.cells ? { cells: res.patch.cells } : {}),
+      cells: cleanedCells,
       ...(res.patch.activities ? { activities: res.patch.activities } : {}),
       ...(res.patch.financeSources ? { financeSources: res.patch.financeSources } : {}),
       ...(res.patch.expenseCategories ? { expenseCategories: res.patch.expenseCategories } : {}),
@@ -7770,10 +7779,14 @@ async function submitApproveSignup(form, triggerBtn = null) {
       showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
       return;
     }
+    if (ui.authUser && !isUuid(rawCellId)) {
+      showToast('Esta célula ainda não possui UUID válido no Supabase. Sincronize as células primeiro.', 'error');
+      return;
+    }
   }
 
   const sector = roleBase === 'supervisor' || roleBase === 'lider' ? rawSector : null;
-  const cellId = roleBase === 'lider' ? rawCellId : null;
+  const cellId = roleBase === 'lider' ? sanitizeUuidOrNull(rawCellId) : null;
   const list = appState.emailPermissions || [];
   const matchIdx = list.findIndex(
     (p) =>
@@ -8689,17 +8702,46 @@ async function handleSubmit(event) {
         }
         return c;
       });
-      persist({ ...appState, cells });
-      if (ui.authUser && savedCell) notifyRemoteResult(await upsertCelula(savedCell));
+      if (ui.authUser && savedCell) {
+        const remoteRes = await upsertCelula(savedCell);
+        if (!remoteRes?.ok && !remoteRes?.offline) {
+          showToast(remoteRes?.error || 'Erro ao atualizar célula no Supabase.', 'error');
+          return;
+        }
+        if (remoteRes?.row) {
+          savedCell = remoteRes.row;
+        }
+        persist({
+          ...appState,
+          cells: cells.map((c) => (c.id === ui.modal.id ? savedCell : c)),
+        });
+      } else {
+        persist({ ...appState, cells });
+      }
       showToast('Célula atualizada.', 'success');
     } else {
-      savedCell = {
-        id: generateId('cel'),
+      const newCellDraft = {
+        id: generateUuid(),
         ...fields,
         meetings: [],
       };
-      persist({ ...appState, cells: [...appState.cells, savedCell] });
-      if (ui.authUser) notifyRemoteResult(await upsertCelula(savedCell));
+      if (ui.authUser) {
+        const remoteRes = await upsertCelula(newCellDraft);
+        if (!remoteRes?.ok && !remoteRes?.offline) {
+          showToast(remoteRes?.error || 'Erro ao criar célula no Supabase.', 'error');
+          return;
+        }
+        savedCell = remoteRes?.row || newCellDraft;
+      } else {
+        savedCell = newCellDraft;
+      }
+      persist({
+        ...appState,
+        cells: [
+          ...appState.cells.filter((c) => !String(c?.id || '').trim().toLowerCase().startsWith('cel_')),
+          savedCell,
+        ],
+      });
       showToast('Nova célula criada.', 'success');
     }
     closeModal();

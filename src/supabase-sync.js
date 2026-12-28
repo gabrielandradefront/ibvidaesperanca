@@ -15,7 +15,7 @@
  *     - midias-ibve (público): logo, vídeo/banner paisagem e capas (somente desenvolvedor)
  */
 
-import { SECTORS, normalizeRoleId, getRoleLevel } from './core.js';
+import { SECTORS, normalizeRoleId, getRoleLevel, isUuid, sanitizeUuidOrNull } from './core.js';
 
 const SUPABASE_CDN_URL = 'https://esm.sh/@supabase/supabase-js@2';
 const DEFAULT_SUPABASE_URL = 'https://ydveostvoavvxgdejxza.supabase.co/rest/v1/';
@@ -122,11 +122,24 @@ function enqueueOfflineWrite(meta) {
   writeOfflineQueue(next);
 }
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_COLUMNS = ['id', 'lider_id', 'celula_designada_id', 'supervisor_id', 'user_id'];
 const missingRecusadoEmTables = new Set();
 
-function isUuid(value) {
-  return UUID_REGEX.test(String(value || '').trim());
+function sanitizeUuidFields(obj, omitIfInvalid = ['id', 'user_id']) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const out = { ...obj };
+  for (const col of UUID_COLUMNS) {
+    if (!(col in out)) continue;
+    const clean = sanitizeUuidOrNull(out[col]);
+    if (clean) {
+      out[col] = clean;
+    } else if (omitIfInvalid.includes(col)) {
+      delete out[col];
+    } else {
+      out[col] = null;
+    }
+  }
+  return out;
 }
 
 function isMissingColumnError(message, columnName) {
@@ -142,13 +155,13 @@ async function executeQueuedOperation(client, item) {
     item.table === 'roteiros_celulas' ||
     item.table === 'carrossel_midias' ||
     item.table === 'solicitacoes_membro' ||
-    item.table === 'perfis_acesso'
+    item.table === 'perfis_acesso' ||
+    item.table === 'celulas'
   ) {
     const cleanPayload =
-      item.payload && typeof item.payload === 'object' ? { ...item.payload } : null;
-    if (cleanPayload && 'id' in cleanPayload && !isUuid(cleanPayload.id)) {
-      delete cleanPayload.id;
-    }
+      item.payload && typeof item.payload === 'object'
+        ? sanitizeUuidFields(item.payload, ['id', 'user_id'])
+        : null;
 
     if (item.action === 'upsert' || item.action === 'insert') {
       if (!cleanPayload) {
@@ -801,18 +814,27 @@ function mapCelulaFromRemote(row) {
 }
 
 export function mapCellsForRemote(cells) {
-  return (cells || []).map((cell) => ({
-    id: cell.id,
-    nome: cell.name,
-    setor: cell.sector,
-    bairro: cell.neighborhood,
-    endereco: cell.address,
-    horario: cell.schedule,
-    lider_nome: cell.leaderName,
-    lider_whatsapp: cell.leaderPhone,
-    membros_fixos: Number(cell.fixedMembers || 0),
-    encontros: Array.isArray(cell.meetings) ? cell.meetings : [],
-  }));
+  return (cells || []).map((cell) => {
+    const raw = {
+      id: cell.id,
+      nome: cell.name,
+      setor: cell.sector,
+      bairro: cell.neighborhood,
+      endereco: cell.address,
+      horario: cell.schedule,
+      lider_nome: cell.leaderName,
+      lider_whatsapp: cell.leaderPhone,
+      membros_fixos: Number(cell.fixedMembers || 0),
+      encontros: Array.isArray(cell.meetings) ? cell.meetings : [],
+    };
+    if ('lider_id' in cell || 'leaderId' in cell) {
+      raw.lider_id = cell.lider_id ?? cell.leaderId ?? null;
+    }
+    if ('supervisor_id' in cell || 'supervisorId' in cell) {
+      raw.supervisor_id = cell.supervisor_id ?? cell.supervisorId ?? null;
+    }
+    return sanitizeUuidFields(raw, ['id', 'user_id']);
+  });
 }
 
 function mapAtividadeFromRemote(row) {
@@ -1062,11 +1084,15 @@ export async function loadRemoteSnapshot(scope = {}) {
   if (sector) {
     celulasQuery = celulasQuery.eq('setor', sector);
   }
-  if (scope?.baseRole === 'lider' && scope?.cellId) {
-    celulasQuery = celulasQuery.eq('id', scope.cellId);
+  if (scope?.baseRole === 'lider' && isUuid(scope?.cellId)) {
+    celulasQuery = celulasQuery.eq('id', String(scope.cellId).trim());
   }
   const celulas = await safeQuery('celulas', celulasQuery, mapCelulaFromRemote);
-  if (celulas) patch.cells = celulas;
+  if (celulas) {
+    patch.cells = celulas.filter(
+      (c) => c && !String(c.id || '').trim().toLowerCase().startsWith('cel_')
+    );
+  }
 
   // roteiros_celulas (oculto para visitante e membro; filtrado por setor para lider/supervisor)
   if (level >= getRoleLevel('lider')) {
@@ -1210,17 +1236,18 @@ export async function upsertPerfilAcesso(perfil, activeBaseRole) {
   if (shouldSendRecusadoEm) {
     payload.recusado_em = perfil.recusado_em || null;
   }
+  const cleanPayload = sanitizeUuidFields(payload, ['id', 'user_id']);
   if (!email) {
     return { ok: false, error: 'E-mail inválido para salvar perfil.' };
   }
   const res = await safeWrite(
     'perfis_acesso',
-    (client) => client.from('perfis_acesso').upsert(payload, { onConflict: 'email' }),
-    { table: 'perfis_acesso', action: 'upsert', payload, options: { onConflict: 'email' }, key: email }
+    (client) => client.from('perfis_acesso').upsert(cleanPayload, { onConflict: 'email' }),
+    { table: 'perfis_acesso', action: 'upsert', payload: cleanPayload, options: { onConflict: 'email' }, key: email }
   );
   if (!res.ok && shouldSendRecusadoEm && isMissingColumnError(res.error, 'recusado_em')) {
     missingRecusadoEmTables.add('perfis_acesso');
-    const fallbackPayload = { ...payload };
+    const fallbackPayload = { ...cleanPayload };
     delete fallbackPayload.recusado_em;
     return safeWrite(
       'perfis_acesso',
@@ -1293,13 +1320,15 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
     payload.recusado_em = perfil.recusado_em || null;
   }
 
+  const cleanPayload = sanitizeUuidFields(payload, ['id', 'user_id']);
   const client = await getSupabaseClient();
   if (!client) {
     return { ok: false, offline: true, error: 'Sem conexão com o Supabase. Tente novamente.' };
   }
 
   const runUpdate = async (dataToSend) => {
-    let query = client.from('perfis_acesso').update(dataToSend);
+    const sanitized = sanitizeUuidFields(dataToSend, ['id', 'user_id']);
+    let query = client.from('perfis_acesso').update(sanitized);
     query =
       matchColumn === 'email'
         ? query.ilike('email', matchValue)
@@ -1308,7 +1337,7 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
   };
 
   try {
-    let { data, error } = await runUpdate(payload);
+    let { data, error } = await runUpdate(cleanPayload);
     if (error && shouldSendRecusadoEm && isMissingColumnError(error.message, 'recusado_em')) {
       missingRecusadoEmTables.add('perfis_acesso');
       const fallbackPayload = { ...payload };
@@ -1357,19 +1386,70 @@ export async function deletePerfilAcesso(idOrEmail) {
 }
 
 export async function upsertCelula(cell) {
-  const [row] = mapCellsForRemote([cell]);
-  return safeWrite(
-    'celulas',
-    (client) => client.from('celulas').upsert(row),
-    { table: 'celulas', action: 'upsert', payload: row, key: row.id }
-  );
+  const [mapped] = mapCellsForRemote([cell]);
+  const row = sanitizeUuidFields(mapped, ['id', 'user_id']);
+  const hasUuidId = isUuid(row.id);
+  const queueKey = hasUuidId ? row.id : `${row.nome || 'celula'}-${Date.now()}`;
+  const client = await getSupabaseClient();
+  if (!client) {
+    enqueueOfflineWrite({
+      table: 'celulas',
+      action: hasUuidId ? 'upsert' : 'insert',
+      payload: row,
+      key: queueKey,
+    });
+    return { ok: false, offline: true, queued: true, error: 'Offline.' };
+  }
+  try {
+    const query = hasUuidId
+      ? client.from('celulas').upsert(row).select().single()
+      : client.from('celulas').insert(row).select().single();
+    const { data, error } = await query;
+    if (error) {
+      const offline = isNetworkError(error.message);
+      if (offline) {
+        enqueueOfflineWrite({
+          table: 'celulas',
+          action: hasUuidId ? 'upsert' : 'insert',
+          payload: row,
+          key: queueKey,
+        });
+      }
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: error.message };
+      return { ok: false, offline, queued: offline, error: error.message };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    return { ok: true, offline: false, row: data ? mapCelulaFromRemote(data) : null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro ao salvar célula.';
+    const offline = isNetworkError(msg);
+    if (offline) {
+      enqueueOfflineWrite({
+        table: 'celulas',
+        action: hasUuidId ? 'upsert' : 'insert',
+        payload: row,
+        key: queueKey,
+      });
+    }
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, queued: offline, error: msg };
+  }
 }
 
 export async function deleteCelula(id) {
+  const cleanId = String(id || '').trim();
+  if (!isUuid(cleanId)) {
+    return { ok: true, localOnly: true };
+  }
   return safeWrite(
     'celulas',
-    (client) => client.from('celulas').delete().eq('id', id),
-    { table: 'celulas', action: 'delete', matchColumn: 'id', matchValue: id, key: id }
+    (client) => client.from('celulas').delete().eq('id', cleanId),
+    { table: 'celulas', action: 'delete', matchColumn: 'id', matchValue: cleanId, key: cleanId }
   );
 }
 
