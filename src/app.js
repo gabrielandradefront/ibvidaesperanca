@@ -43,6 +43,7 @@ import {
   signOutSupabase,
   getCurrentSupabaseSession,
   onSupabaseAuthChange,
+  subscribeToMyProfileApproval,
   loadRemoteSnapshot,
   upsertPerfilAcesso,
   deletePerfilAcesso,
@@ -97,6 +98,7 @@ const ui = {
   lastLoginEmail: '',
   lastSignupName: '',
   guestMode: false, // true apenas quando o usuário escolhe "Continuar como visitante"
+  approvalReady: null, // { roleBase, roleLabel } quando aprovado via Supabase Realtime
   syncing: false,
   sessionEmail: '',
   bannerPlaying: true,
@@ -135,6 +137,8 @@ let pendingGuidePdfFile = null;
 let pendingCarouselFile = null;
 let carouselAutoTimer = null;
 let carouselTouchStartX = null;
+let approvalUnsubscribe = null;
+let approvalWatchedUserId = null;
 
 const TABS_BY_ROLE = {
   visitante: [
@@ -222,6 +226,16 @@ function sectorBadge(sector) {
 
 function getActiveScope() {
   if (ui.authUser) {
+    if (isUserBlockedByApproval(ui.authUser)) {
+      return {
+        baseRole: 'visitante',
+        sector: null,
+        cellId: null,
+        ativo: false,
+        isRestrictedSession: true,
+        isSupabaseAuth: true,
+      };
+    }
     const baseRole = normalizeRoleId(ui.authUser.role_base);
     const rawSector = ui.authUser.setor_designado;
     const rawCellId = ui.authUser.celula_designada_id ?? null;
@@ -5574,50 +5588,113 @@ function renderMainContent() {
   return renderVisitante();
 }
 
-function renderApprovalStatusScreen(user) {
-  const root = document.getElementById('app');
-  if (!root) return;
+function stopApprovalWatcher() {
+  if (typeof approvalUnsubscribe === 'function') {
+    try {
+      approvalUnsubscribe();
+    } catch {
+      // ignora erro ao encerrar assinatura Realtime
+    }
+  }
+  approvalUnsubscribe = null;
+  approvalWatchedUserId = null;
+}
 
-  syncBodyDensity('sobrio');
-  const status = getProfileApprovalStatus(user);
-  const isRejected = status === 'recusado';
+async function ensureApprovalWatcher(user) {
+  if (!user || getProfileApprovalStatus(user) !== 'pendente') {
+    stopApprovalWatcher();
+    return;
+  }
+  const uid = String(user.user_id || user.id || '').trim();
+  if (!uid) return;
+  if (approvalWatchedUserId === uid && approvalUnsubscribe) return;
+
+  stopApprovalWatcher();
+  approvalWatchedUserId = uid;
+
+  const unsub = await subscribeToMyProfileApproval(uid, (updatedProfile) => {
+    if (!updatedProfile) return;
+    if (approvalWatchedUserId !== uid) return;
+
+    const nextStatus = getProfileApprovalStatus(updatedProfile);
+    if (nextStatus === 'aprovado' && updatedProfile.ativo === true) {
+      const roleBase = normalizeRoleId(updatedProfile.role_base);
+      const roleObj = ROLES.find((r) => r.id === roleBase);
+      const roleLabel = roleObj ? roleObj.label : roleBase;
+      ui.approvalReady = { roleBase, roleLabel };
+      stopApprovalWatcher();
+      renderApp();
+      return;
+    }
+
+    if (nextStatus === 'recusado') {
+      ui.authUser = {
+        ...ui.authUser,
+        status_aprovacao: 'recusado',
+        ativo: false,
+      };
+      stopApprovalWatcher();
+      renderApp();
+    }
+  });
+
+  if (approvalWatchedUserId === uid) {
+    approvalUnsubscribe = unsub;
+  } else {
+    try {
+      unsub();
+    } catch {
+      // ignora erro ao descartar canal obsoleto
+    }
+  }
+}
+
+function renderApprovalBanner() {
+  if (!ui.authUser || !isUserBlockedByApproval(ui.authUser)) return '';
+  if (ui.approvalReady) return '';
+
+  const status = getProfileApprovalStatus(ui.authUser);
   const contactEmail = appState.church.publicEmail || 'ibve1962@gmail.com';
-  const displayName = String(user?.nome || '').trim();
-
-  root.innerHTML = `
-    <div class="auth-gate">
-      <div class="auth-card auth-status-card" role="status" aria-live="polite">
-        <div class="auth-brand">
-          <div class="auth-logo-slot">${getLogoMarkup(64)}</div>
-          <h1 class="auth-title">${escapeHtml(appState.church.name)}</h1>
-        </div>
-
-        ${
-          isRejected
-            ? `<p class="auth-status-message">
-                Seu acesso ao sistema não foi liberado neste momento. Caso precise de ajuda ou queira falar com a liderança, entre em contato pelo e-mail
-                <a class="auth-status-contact" href="mailto:${escapeHtml(contactEmail)}">${escapeHtml(contactEmail)}</a>.
-              </p>`
-            : `<p class="auth-status-message">
-                ${displayName ? `Olá, ${escapeHtml(displayName)}. ` : ''}Cadastro recebido! Aguarde a aprovação da liderança da família IBVE para acessar o sistema.
-              </p>`
-        }
-
-        <p class="auth-status-meta">${escapeHtml(user?.email || '')}</p>
-
-        <button type="button" class="btn btn-outline" style="width:100%; justify-content:center;" data-action="sign-out-supabase">
-          ${icon('logOut', 15)}
-          <span>Sair</span>
-        </button>
+  if (status === 'recusado') {
+    return `
+      <div class="approval-banner is-rejected" role="status" aria-live="polite">
+        ${icon('alertTriangle', 16)}
+        <span>
+          Seu acesso interno não foi liberado neste momento. Você pode continuar navegando como visitante ou falar com a liderança pelo e-mail
+          <a class="auth-status-contact" href="mailto:${escapeHtml(contactEmail)}">${escapeHtml(contactEmail)}</a>.
+        </span>
       </div>
+    `;
+  }
 
-      <p class="auth-gate-footer">
-        ${escapeHtml(appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro')} · ${escapeHtml(contactEmail)}
-      </p>
+  return `
+    <div class="approval-banner" role="status" aria-live="polite">
+      ${icon('info', 16)}
+      <span>Cadastro em análise pela liderança da família IBVE. Enquanto isso, você navega como visitante.</span>
     </div>
   `;
+}
 
-  renderModal();
+function renderApprovalReadyCard() {
+  if (!ui.approvalReady) return '';
+  const roleLabel = String(ui.approvalReady.roleLabel || ui.approvalReady.roleBase || 'Membro');
+
+  return `
+    <aside class="approval-ready-card" role="alert" aria-live="assertive">
+      <div class="approval-ready-icon" aria-hidden="true">${icon('check', 16)}</div>
+      <div class="approval-ready-body">
+        <p class="approval-ready-text">
+          Seu acesso foi aprovado como <strong>${escapeHtml(roleLabel)}</strong>! Atualize a página para liberar seu painel.
+        </p>
+        <div class="approval-ready-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="reload-page">
+            ${icon('refresh', 14)}
+            <span>Atualizar página</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+  `;
 }
 
 function renderLoginGate() {
@@ -5724,20 +5801,16 @@ function renderApp() {
     return;
   }
 
-  if (ui.authUser && isUserBlockedByApproval(ui.authUser)) {
-    renderApprovalStatusScreen(ui.authUser);
-    return;
-  }
-
   const scope = getActiveScope();
   const baseRole = scope.baseRole;
   const isGuest = !ui.authUser && ui.guestMode;
+  const isPendingOrRefused = Boolean(ui.authUser && isUserBlockedByApproval(ui.authUser));
   const lockedSector = getLockedSector();
-  const allowedRoles = isGuest ? [] : getAllowedRolesForBase(baseRole);
-  if (!isGuest && !allowedRoles.some((r) => r.id === ui.role)) {
+  const allowedRoles = isGuest || isPendingOrRefused ? [] : getAllowedRolesForBase(baseRole);
+  if (!isGuest && !isPendingOrRefused && !allowedRoles.some((r) => r.id === ui.role)) {
     ui.role = baseRole;
   }
-  if (isGuest) {
+  if (isGuest || isPendingOrRefused) {
     ui.role = 'visitante';
   }
   if (lockedSector) {
@@ -5851,9 +5924,12 @@ function renderApp() {
         </aside>
 
         <main class="main-content" id="main-content">
+          ${renderApprovalBanner()}
           ${renderMainContent()}
         </main>
       </div>
+
+      ${renderApprovalReadyCard()}
 
       <footer class="app-footer">
         <div class="footer-inner">
@@ -6100,10 +6176,17 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'reload-page') {
+    window.location.reload();
+    return;
+  }
+
   if (action === 'sign-out-supabase') {
+    stopApprovalWatcher();
     await signOutSupabase();
     ui.authUser = null;
     ui.guestMode = false;
+    ui.approvalReady = null;
     ui.authError = '';
     ui.authNotice = '';
     ui.authMode = 'login';
@@ -7480,9 +7563,19 @@ async function handleSubmit(event) {
 
     if (res.hasSession && res.user) {
       ui.lastLoginEmail = '';
+      ui.approvalReady = null;
       applyAuthUser(res.user);
-      showToast('Cadastro recebido! Aguarde a aprovação da liderança.', 'success');
+      showToast('Cadastro recebido! Enquanto isso, você navega como visitante.', 'success');
       renderApp();
+      ensureApprovalWatcher(res.user);
+      fetchCarrosselMidiasPublic()
+        .then((carRes) => {
+          if (carRes?.ok && Array.isArray(carRes.items)) {
+            persist({ ...appState, carouselMedia: carRes.items });
+            renderApp();
+          }
+        })
+        .catch(() => {});
       return;
     }
 
@@ -7518,12 +7611,23 @@ async function handleSubmit(event) {
     ui.guestMode = false;
     ui.authError = '';
     ui.authMode = 'login';
+    ui.approvalReady = null;
     applyAuthUser(res.user);
     closeModal();
     if (isUserBlockedByApproval(res.user)) {
       renderApp();
+      ensureApprovalWatcher(res.user);
+      fetchCarrosselMidiasPublic()
+        .then((carRes) => {
+          if (carRes?.ok && Array.isArray(carRes.items)) {
+            persist({ ...appState, carouselMedia: carRes.items });
+            renderApp();
+          }
+        })
+        .catch(() => {});
       return;
     }
+    stopApprovalWatcher();
     const roleLabel = ROLES.find((r) => r.id === getActiveScope().baseRole)?.label || res.user.role_base;
     const sectorSuffix =
       getActiveScope().baseRole === 'supervisor' && getActiveScope().sector
@@ -8580,11 +8684,23 @@ async function bootstrapSupabase() {
   } else if (sessionRes.user) {
     ui.authError = '';
     ui.guestMode = false;
+    ui.approvalReady = null;
     applyAuthUser(sessionRes.user);
     renderApp();
     if (!isUserBlockedByApproval(sessionRes.user)) {
+      stopApprovalWatcher();
       await syncFromSupabase(true);
       renderApp();
+    } else {
+      ensureApprovalWatcher(sessionRes.user);
+      fetchCarrosselMidiasPublic()
+        .then((carRes) => {
+          if (carRes?.ok && Array.isArray(carRes.items)) {
+            persist({ ...appState, carouselMedia: carRes.items });
+            renderApp();
+          }
+        })
+        .catch(() => {});
     }
   } else {
     renderApp();
@@ -8608,7 +8724,9 @@ async function bootstrapSupabase() {
 
   await onSupabaseAuthChange(async (session) => {
     if (!session && ui.authUser) {
+      stopApprovalWatcher();
       ui.guestMode = false;
+      ui.approvalReady = null;
       ui.authError = '';
       applyAuthUser(null);
       renderApp();

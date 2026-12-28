@@ -724,6 +724,46 @@ export async function onSupabaseAuthChange(callback) {
   return () => data?.subscription?.unsubscribe?.();
 }
 
+/**
+ * Escuta atualizações em tempo real na tabela `perfis_acesso` para o próprio usuário.
+ * @param {string} userId
+ * @param {(profile: any) => void} onUpdate
+ * @returns {Promise<() => void>}
+ */
+export async function subscribeToMyProfileApproval(userId, onUpdate) {
+  const cleanUid = String(userId || '').trim();
+  if (!isUuid(cleanUid) || typeof onUpdate !== 'function') return () => {};
+  const client = await getSupabaseClient();
+  if (!client || typeof client.channel !== 'function') return () => {};
+
+  const channelName = `perfil-aprovacao-${cleanUid}`;
+  const channel = client
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'perfis_acesso',
+        filter: `user_id=eq.${cleanUid}`,
+      },
+      (payload) => {
+        if (!payload?.new) return;
+        const mapped = mapPerfilRow(payload.new);
+        if (mapped) onUpdate(mapped);
+      }
+    )
+    .subscribe();
+
+  return () => {
+    try {
+      client.removeChannel(channel);
+    } catch {
+      // ignora erro ao encerrar canal Realtime
+    }
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Mapeamento das 10 tabelas reais                                            */
 /* -------------------------------------------------------------------------- */
