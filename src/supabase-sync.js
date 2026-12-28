@@ -1286,7 +1286,9 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
     celula_designada_id: role_base === 'lider' ? rawCellId || null : null,
   };
   const shouldSendRecusadoEm =
-    perfil?.recusado_em !== undefined && !missingRecusadoEmTables.has('perfis_acesso');
+    status_aprovacao === 'recusado' &&
+    perfil?.recusado_em !== undefined &&
+    !missingRecusadoEmTables.has('perfis_acesso');
   if (shouldSendRecusadoEm) {
     payload.recusado_em = perfil.recusado_em || null;
   }
@@ -1302,7 +1304,7 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
       matchColumn === 'email'
         ? query.ilike('email', matchValue)
         : query.eq(matchColumn, matchValue);
-    return query.select('*').maybeSingle();
+    return query.select();
   };
 
   try {
@@ -1318,19 +1320,19 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
       lastSyncInfo = { ...lastSyncInfo, offline, lastError: error.message };
       return { ok: false, offline, error: error.message };
     }
-    if (!data) {
-      const msg =
-        'Nenhum perfil atualizado no Supabase. Verifique permissões (RLS) ou recarregue a lista.';
+    if (!Array.isArray(data) || data.length === 0) {
+      const msg = 'Nenhuma linha foi atualizada no Supabase (verifique o ID ou permissão RLS)';
       lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: msg };
       return { ok: false, offline: false, error: msg };
     }
+    const updatedRow = mapPerfilRow(data[0]);
     lastSyncInfo = {
       ...lastSyncInfo,
       offline: false,
       lastError: null,
       lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
     };
-    return { ok: true, offline: false, row: mapPerfilRow(data) };
+    return { ok: true, offline: false, row: updatedRow };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Erro ao atualizar perfil no Supabase.';
     const offline = isNetworkError(msg);

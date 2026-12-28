@@ -7907,19 +7907,26 @@ async function handleSubmit(event) {
     let savedProfile = updatedProfile;
     if (ui.authUser) {
       const remoteRes = await updatePerfilAcesso(updatedProfile, getActiveScope().baseRole);
-      if (!remoteRes?.ok) {
+      if (
+        !remoteRes?.ok ||
+        !remoteRes.row ||
+        remoteRes.row.status_aprovacao !== 'aprovado'
+      ) {
         if (submitBtn) submitBtn.disabled = false;
-        showToast(remoteRes?.error || 'Erro ao aprovar cadastro no Supabase.', 'error');
+        showToast(
+          remoteRes?.error ||
+            'Nenhuma linha foi atualizada no Supabase (verifique o ID ou permissão RLS)',
+          'error'
+        );
         return;
       }
-      if (remoteRes.row) {
-        savedProfile = {
-          ...updatedProfile,
-          ...remoteRes.row,
-          status_aprovacao: 'aprovado',
-          ativo: true,
-        };
-      }
+      savedProfile = {
+        ...updatedProfile,
+        ...remoteRes.row,
+        status_aprovacao: 'aprovado',
+        ativo: true,
+        recusado_em: null,
+      };
     }
     const savedEmail = String(savedProfile.email || '').trim().toLowerCase();
     const savedId = String(savedProfile.id || '').trim();
