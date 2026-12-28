@@ -46,6 +46,7 @@ import {
   subscribeToMyProfileApproval,
   loadRemoteSnapshot,
   upsertPerfilAcesso,
+  updatePerfilAcesso,
   deletePerfilAcesso,
   upsertCelula,
   deleteCelula,
@@ -139,6 +140,10 @@ let carouselAutoTimer = null;
 let carouselTouchStartX = null;
 let approvalUnsubscribe = null;
 let approvalWatchedUserId = null;
+const REJECTED_TTL_MS = 5 * 60 * 1000;
+const REJECTED_TS_STORAGE_KEY = 'ibve_rejected_timestamps_v1';
+let rejectedExpiryTimer = null;
+let lastVisibleRejectedKey = '';
 
 const TABS_BY_ROLE = {
   visitante: [
@@ -294,9 +299,172 @@ function getPendingSignupRequests() {
   return (appState.emailPermissions || [])
     .filter((p) => {
       const email = String(p?.email || '').trim().toLowerCase();
-      return Boolean(email) && getProfileApprovalStatus(p) === 'pendente';
+      const status = String(p?.status_aprovacao ?? p?.approvalStatus ?? '')
+        .trim()
+        .toLowerCase();
+      return Boolean(email) && status === 'pendente';
     })
     .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+function loadRejectedTimestamps() {
+  try {
+    const raw = localStorage.getItem(REJECTED_TS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRejectedTimestamps(map) {
+  try {
+    localStorage.setItem(REJECTED_TS_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch {
+    // ignora falha de armazenamento local
+  }
+}
+
+function setRejectedTimestamp(kind, keyOrKeys, isoValue) {
+  const keys = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
+  const map = loadRejectedTimestamps();
+  const now = Date.now();
+  // Remove entradas muito antigas (24h) para manter o storage enxuto
+  for (const [k, val] of Object.entries(map)) {
+    const parsed = Date.parse(String(val || ''));
+    if (!Number.isFinite(parsed) || now - parsed > 24 * 60 * 60 * 1000) {
+      delete map[k];
+    }
+  }
+  for (const rawKey of keys) {
+    const clean = String(rawKey || '').trim().toLowerCase();
+    if (!clean) continue;
+    const storageKey = `${kind}:${clean}`;
+    if (isoValue) {
+      map[storageKey] = isoValue;
+    } else {
+      delete map[storageKey];
+    }
+  }
+  saveRejectedTimestamps(map);
+}
+
+function getRejectedTimestampMs(kind, record) {
+  if (!record) return null;
+  if (record.recusado_em) {
+    const ts = Date.parse(String(record.recusado_em));
+    if (Number.isFinite(ts)) return ts;
+  }
+  const map = loadRejectedTimestamps();
+  const candidateKeys =
+    kind === 'signup'
+      ? [
+          String(record.email || '').trim().toLowerCase(),
+          String(record.id || '').trim().toLowerCase(),
+        ]
+      : [String(record.id || '').trim().toLowerCase()];
+  for (const ck of candidateKeys) {
+    if (!ck) continue;
+    const stored = map[`${kind}:${ck}`];
+    if (stored) {
+      const ts = Date.parse(String(stored));
+      if (Number.isFinite(ts)) return ts;
+    }
+  }
+  if (record.updatedAt) {
+    const ts = Date.parse(String(record.updatedAt));
+    if (Number.isFinite(ts)) return ts;
+  }
+  return null;
+}
+
+function formatRefusedTime(tsMs) {
+  if (!Number.isFinite(tsMs)) return '';
+  try {
+    return new Date(tsMs).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function getRecentlyRejectedRecords(nowMs = Date.now()) {
+  if (!canManageLeadership()) return [];
+  const items = [];
+
+  for (const perm of appState.emailPermissions || []) {
+    const email = String(perm?.email || '').trim().toLowerCase();
+    if (!email || getProfileApprovalStatus(perm) !== 'recusado') continue;
+    const refusedAtMs = getRejectedTimestampMs('signup', perm);
+    if (refusedAtMs === null || nowMs - refusedAtMs >= REJECTED_TTL_MS) continue;
+    items.push({
+      key: `signup:${perm.id || email}:${refusedAtMs}`,
+      kind: 'signup',
+      id: String(perm.id || ''),
+      email,
+      fullName: String(perm.nome || '').trim() || formatNameFromEmail(email),
+      origin: 'Autocadastro',
+      refusedAtMs,
+    });
+  }
+
+  for (const req of appState.membershipRequests || []) {
+    if (req?.status !== 'recusada') continue;
+    const refusedAtMs = getRejectedTimestampMs('req', req);
+    if (refusedAtMs === null || nowMs - refusedAtMs >= REJECTED_TTL_MS) continue;
+    items.push({
+      key: `req:${req.id}:${refusedAtMs}`,
+      kind: 'req',
+      id: String(req.id || ''),
+      email: String(req.email || '').trim(),
+      fullName: String(req.fullName || '').trim() || 'Solicitante',
+      origin: String(req.reason || '').trim() || 'Solicitação de membresia',
+      refusedAtMs,
+    });
+  }
+
+  return items.sort((a, b) => b.refusedAtMs - a.refusedAtMs);
+}
+
+function clearRejectedExpiryTimer() {
+  if (rejectedExpiryTimer) {
+    clearInterval(rejectedExpiryTimer);
+    rejectedExpiryTimer = null;
+  }
+}
+
+function syncRejectedExpiryTimer() {
+  const activeTab = ui.tab === 'membresia' && canManageLeadership();
+  const sectionEl = document.getElementById('recent-rejected-section');
+  if (!activeTab || !sectionEl) {
+    clearRejectedExpiryTimer();
+    lastVisibleRejectedKey = '';
+    return;
+  }
+  const current = getRecentlyRejectedRecords();
+  lastVisibleRejectedKey = current.map((item) => item.key).join('|');
+  if (current.length === 0) {
+    clearRejectedExpiryTimer();
+    return;
+  }
+  if (!rejectedExpiryTimer) {
+    rejectedExpiryTimer = setInterval(() => {
+      const targetEl = document.getElementById('recent-rejected-section');
+      if (ui.tab !== 'membresia' || !canManageLeadership() || !targetEl) {
+        clearRejectedExpiryTimer();
+        lastVisibleRejectedKey = '';
+        return;
+      }
+      const next = getRecentlyRejectedRecords();
+      const nextKey = next.map((item) => item.key).join('|');
+      if (nextKey !== lastVisibleRejectedKey) {
+        lastVisibleRejectedKey = nextKey;
+        targetEl.innerHTML = renderRecentlyRejectedInnerHtml(next);
+        if (next.length === 0) {
+          clearRejectedExpiryTimer();
+        }
+      }
+    }, 15000);
+  }
 }
 
 function formatCurrencyMask(raw) {
@@ -1364,51 +1532,120 @@ function getUnifiedMembershipRecords() {
   return [...baseRecords, ...derivedMembers];
 }
 
-function renderPendingSignupsCard() {
+function renderPendingApprovalsBlock() {
   if (!canManageLeadership()) return '';
-  const pending = getPendingSignupRequests();
-  if (pending.length === 0) return '';
+  const pendingSignups = getPendingSignupRequests().map((req) => ({
+    kind: 'signup',
+    id: String(req.id || ''),
+    email: String(req.email || '').trim().toLowerCase(),
+    fullName: String(req.nome || '').trim() || formatNameFromEmail(req.email),
+    origin: 'Autocadastro',
+    createdAt: req.createdAt || '',
+  }));
+  const pendingRequests = (appState.membershipRequests || [])
+    .filter((r) => r && String(r.status || '').trim().toLowerCase() === 'pendente')
+    .map((req) => ({
+      kind: 'req',
+      id: String(req.id || ''),
+      email: String(req.email || '').trim(),
+      fullName: String(req.fullName || '').trim() || 'Solicitante',
+      origin: String(req.reason || '').trim() || 'Solicitação de membresia',
+      createdAt: req.createdAt || '',
+    }));
+
+  const pendingAll = [...pendingSignups, ...pendingRequests].sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
 
   return `
-    <section class="card stack-sm signup-pending-card" aria-label="Solicitações de cadastro">
+    <section class="card stack-sm signup-pending-card" aria-label="Aguardando aprovação">
       <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:center;">
         <div class="row-wrap" style="gap:8px; align-items:center;">
           ${icon('users', 16)}
-          <h2 class="section-title" style="margin:0; font-size:15px;">Solicitações de cadastro</h2>
-          <span class="chip chip-blue tabular">${pending.length} pendente${pending.length > 1 ? 's' : ''}</span>
+          <h2 class="section-title" style="margin:0; font-size:15px;">Aguardando aprovação</h2>
+          <span class="chip ${pendingAll.length > 0 ? 'chip-blue' : 'chip-neutral'} tabular">${pendingAll.length}</span>
         </div>
       </div>
+
+      ${
+        pendingAll.length > 0
+          ? `<div class="signup-pending-list">
+              ${pendingAll
+                .map((item) => {
+                  const dateLabel = item.createdAt ? formatDateBR(item.createdAt) : 'Data não informada';
+                  const emailPart = item.email ? `${escapeHtml(item.email)} · ` : '';
+                  const approveAttrs =
+                    item.kind === 'signup'
+                      ? `data-action="open-approve-signup" data-id="${escapeHtml(item.id)}" data-email="${escapeHtml(item.email)}"`
+                      : `data-action="open-decision" data-id="${escapeHtml(item.id)}" data-decision="aprovada"`;
+                  const rejectAttrs =
+                    item.kind === 'signup'
+                      ? `data-action="reject-signup" data-id="${escapeHtml(item.id)}" data-email="${escapeHtml(item.email)}"`
+                      : `data-action="open-decision" data-id="${escapeHtml(item.id)}" data-decision="recusada"`;
+                  return `
+                    <div class="signup-pending-row">
+                      <div class="signup-pending-info">
+                        <span class="signup-pending-name">${escapeHtml(item.fullName)}</span>
+                        <span class="signup-pending-meta">${emailPart}${escapeHtml(item.origin)} · ${escapeHtml(dateLabel)}</span>
+                      </div>
+                      <div class="signup-pending-actions">
+                        <button type="button" class="btn btn-green btn-sm" ${approveAttrs}>
+                          ${icon('check', 14)}
+                          <span>Aprovar</span>
+                        </button>
+                        <button type="button" class="btn btn-danger btn-sm" ${rejectAttrs}>
+                          ${icon('x', 14)}
+                          <span>Recusar</span>
+                        </button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>`
+          : `<div class="pending-empty-row">
+              <span>Nenhuma solicitação pendente no momento.</span>
+              <button type="button" class="btn btn-outline btn-sm" data-action="sync-supabase" ${ui.syncing ? 'disabled' : ''}>
+                ${icon('refresh', 14)}
+                <span>Atualizar</span>
+              </button>
+            </div>`
+      }
+    </section>
+  `;
+}
+
+function renderRecentlyRejectedInnerHtml(items) {
+  if (!items || items.length === 0) return '';
+  return `
+    <section class="card stack-sm rejected-recent-card" aria-label="Recusados recentemente">
+      <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:center;">
+        <div class="row-wrap" style="gap:8px; align-items:center;">
+          ${icon('clipboard', 15)}
+          <h2 class="section-title" style="margin:0; font-size:14px;">Recusados recentemente</h2>
+          <span class="chip chip-neutral tabular">${items.length}</span>
+        </div>
+        <span class="rejected-recent-hint">Visível por 5 minutos</span>
+      </div>
       <div class="signup-pending-list">
-        ${pending
-          .map((req) => {
-            const displayName = String(req.nome || '').trim() || formatNameFromEmail(req.email);
-            const dateLabel = req.createdAt ? formatDateBR(req.createdAt) : 'Data não informada';
+        ${items
+          .map((item) => {
+            const emailPart = item.email ? `${escapeHtml(item.email)} · ` : '';
+            const timeLabel = formatRefusedTime(item.refusedAtMs);
+            const approveAttrs =
+              item.kind === 'signup'
+                ? `data-action="open-approve-signup" data-id="${escapeHtml(item.id)}" data-email="${escapeHtml(item.email)}"`
+                : `data-action="open-decision" data-id="${escapeHtml(item.id)}" data-decision="aprovada"`;
             return `
               <div class="signup-pending-row">
                 <div class="signup-pending-info">
-                  <span class="signup-pending-name">${escapeHtml(displayName)}</span>
-                  <span class="signup-pending-meta">${escapeHtml(req.email)} · Pedido em ${escapeHtml(dateLabel)}</span>
+                  <span class="signup-pending-name">${escapeHtml(item.fullName)}</span>
+                  <span class="signup-pending-meta">${emailPart}${escapeHtml(item.origin)}${timeLabel ? ` · Recusado às ${escapeHtml(timeLabel)}` : ''}</span>
                 </div>
                 <div class="signup-pending-actions">
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm"
-                    data-action="open-approve-signup"
-                    data-id="${escapeHtml(String(req.id || ''))}"
-                    data-email="${escapeHtml(req.email)}"
-                  >
+                  <button type="button" class="btn btn-green btn-sm" ${approveAttrs}>
                     ${icon('check', 14)}
                     <span>Aprovar</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-outline btn-sm"
-                    data-action="reject-signup"
-                    data-id="${escapeHtml(String(req.id || ''))}"
-                    data-email="${escapeHtml(req.email)}"
-                  >
-                    ${icon('x', 14)}
-                    <span>Recusar</span>
                   </button>
                 </div>
               </div>
@@ -1422,28 +1659,17 @@ function renderPendingSignupsCard() {
 
 function renderMembershipQueue(canDecide = true) {
   const lockedSector = getLockedSector();
+  const isLeadership = canManageLeadership();
   const unifiedRecords = getUnifiedMembershipRecords();
+  const approvedBase = unifiedRecords.filter((r) => r.status === 'aprovada');
   const baseSource = lockedSector
-    ? unifiedRecords.filter((r) => resolveMembershipSector(r) === lockedSector)
-    : unifiedRecords;
-
-  const counts = {
-    todas: baseSource.length,
-    ativos: baseSource.filter((r) => r.status !== 'recusada').length,
-    pendente: baseSource.filter((r) => r.status === 'pendente').length,
-    aprovada: baseSource.filter((r) => r.status === 'aprovada').length,
-    recusada: baseSource.filter((r) => r.status === 'recusada').length,
-  };
+    ? approvedBase.filter((r) => resolveMembershipSector(r) === lockedSector)
+    : approvedBase;
 
   const effectiveSector = lockedSector || ui.membershipSector;
   const query = String(ui.membershipSearch || '').trim().toLowerCase();
 
   let list = baseSource;
-  if (ui.membershipFilter === 'todas') {
-    list = list.filter((r) => r.status !== 'recusada');
-  } else {
-    list = list.filter((r) => r.status === ui.membershipFilter);
-  }
   if (effectiveSector !== 'Todos') {
     list = list.filter((r) => resolveMembershipSector(r) === effectiveSector);
   }
@@ -1487,7 +1713,6 @@ function renderMembershipQueue(canDecide = true) {
   });
 
   const activeFilterCount =
-    (ui.membershipFilter !== 'todas' ? 1 : 0) +
     (!lockedSector && ui.membershipSector !== 'Todos' ? 1 : 0) +
     (ui.membershipReason !== 'todas' ? 1 : 0) +
     (ui.membershipSort !== 'recentes' ? 1 : 0);
@@ -1499,22 +1724,7 @@ function renderMembershipQueue(canDecide = true) {
     { id: 'antigos', label: 'Mais antigos' },
   ];
 
-  const statusOptions = [
-    { id: 'todas', label: 'Ativos' },
-    { id: 'aprovada', label: 'Aprovado' },
-    { id: 'pendente', label: 'Pendente' },
-    { id: 'recusada', label: 'Recusadas' },
-  ];
-
-  const statusLabel = {
-    pendente: 'Pendente',
-    aprovada: 'Aprovada',
-    recusada: 'Recusada',
-  };
-
-  const rejectedRecords = baseSource
-    .filter((r) => r.status === 'recusada')
-    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const recentRejected = isLeadership ? getRecentlyRejectedRecords() : [];
 
   return `
     <div class="page-header">
@@ -1524,31 +1734,19 @@ function renderMembershipQueue(canDecide = true) {
       </div>
     </div>
 
-    ${renderPendingSignupsCard()}
+    ${isLeadership ? renderPendingApprovalsBlock() : ''}
 
-    <div class="stats-grid stats-grid-4">
-      <div class="stat-card">
-        <span class="stat-label">Pendentes e aprovadas</span>
-        <span class="stat-value">${counts.ativos}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Pendentes</span>
-        <span class="stat-value">${counts.pendente}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Aprovadas</span>
-        <span class="stat-value stat-green">${counts.aprovada}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Recusadas</span>
-        <span class="stat-value stat-danger">${counts.recusada}</span>
-      </div>
-    </div>
-
-    <section class="card stack-md">
+    <section class="card stack-md" aria-label="Membros da IBVE">
       <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
-        <div class="meta-inline">
-          <span>${ui.membershipListOpen ? `${filtered.length} registro(s) exibido(s)` : `${ui.membershipFilter === 'recusada' ? counts.recusada : counts.ativos} registro(s) · Lista recolhida`}</span>
+        <div class="stack-sm" style="gap:2px;">
+          <div class="row-wrap" style="gap:8px; align-items:center;">
+            ${icon('users', 16)}
+            <h2 class="section-title" style="margin:0; font-size:15px;">Membros da IBVE</h2>
+            <span class="chip chip-neutral tabular">${baseSource.length}</span>
+          </div>
+          <div class="meta-inline">
+            <span>${ui.membershipListOpen ? `${filtered.length} membro(s) exibido(s)` : `${baseSource.length} membro(s) · Lista recolhida`}</span>
+          </div>
         </div>
         <button type="button" class="btn ${ui.membershipListOpen ? 'btn-outline' : 'btn-primary'} btn-sm" data-action="toggle-membership-list">
           ${icon(ui.membershipListOpen ? 'chevronDown' : 'users', 15)}
@@ -1602,24 +1800,6 @@ function renderMembershipQueue(canDecide = true) {
                             type="button"
                             class="filter-option-btn ${ui.membershipSort === opt.id ? 'is-active' : ''}"
                             data-action="sort-membership"
-                            data-value="${escapeHtml(opt.id)}"
-                          >${escapeHtml(opt.label)}</button>
-                        `
-                          )
-                          .join('')}
-                      </div>
-                    </div>
-
-                    <div class="filter-popover-group">
-                      <span class="filter-popover-label">Status</span>
-                      <div class="filter-option-list">
-                        ${statusOptions
-                          .map(
-                            (opt) => `
-                          <button
-                            type="button"
-                            class="filter-option-btn ${ui.membershipFilter === opt.id ? 'is-active' : ''}"
-                            data-action="filter-membership"
                             data-value="${escapeHtml(opt.id)}"
                           >${escapeHtml(opt.label)}</button>
                         `
@@ -1718,7 +1898,7 @@ function renderMembershipQueue(canDecide = true) {
                       <span>${req.isFromProfile ? 'Vinculado ao perfil' : `Enviada em ${escapeHtml(formatDateBR(req.createdAt))}`}</span>
                     </div>
                   </div>
-                  <span class="status-text status-${escapeHtml(req.status)}">${escapeHtml(statusLabel[req.status] || req.status)}</span>
+                  <span class="status-text status-aprovada">Aprovada</span>
                 </div>
 
                 <div class="stack-sm" style="gap:3px; font-size:13px; color:var(--text-secondary);">
@@ -1730,25 +1910,13 @@ function renderMembershipQueue(canDecide = true) {
                 </div>
 
                 ${
-                  canDecide && !req.isFromProfile
+                  canDecide && isLeadership && !req.isFromProfile
                     ? `
                   <div class="row-wrap" style="padding-top:4px;">
-                    ${
-                      req.status !== 'aprovada'
-                        ? `<button type="button" class="btn btn-green btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="aprovada">
-                            ${icon('check', 14)}
-                            <span>Aprovar</span>
-                          </button>`
-                        : ''
-                    }
-                    ${
-                      req.status !== 'recusada'
-                        ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
-                            ${icon('x', 14)}
-                            <span>Recusar</span>
-                          </button>`
-                        : ''
-                    }
+                    <button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
+                      ${icon('x', 14)}
+                      <span>Recusar</span>
+                    </button>
                   </div>
                 `
                     : ''
@@ -1759,65 +1927,14 @@ function renderMembershipQueue(canDecide = true) {
               .join('')}
           </div>
         `
-            : `<div class="empty-state">${icon('clipboard', 24)}<span>Nenhum registro encontrado para esta busca.</span></div>`
+            : `<div class="empty-state">${icon('clipboard', 24)}<span>Nenhum membro encontrado para esta busca.</span></div>`
         }
       `
           : ''
       }
     </section>
 
-    ${
-      ui.membershipFilter !== 'recusada' && rejectedRecords.length > 0
-        ? `
-      <details class="collapsible">
-        <summary>
-          <div class="summary-left">
-            <span class="summary-title">${icon('clipboard', 16)} Histórico de recusadas</span>
-            <span class="summary-sub">${rejectedRecords.length} solicitação(ões) arquivada(s) fora da lista principal</span>
-          </div>
-          <span class="summary-chevron">${icon('chevronDown', 18)}</span>
-        </summary>
-        <div class="collapsible-body stack-sm" style="padding-top:12px;">
-          <div class="item-list">
-            ${rejectedRecords
-              .map(
-                (req) => `
-              <div class="item-row">
-                <div class="row-between">
-                  <div>
-                    <strong style="font-size:14px; font-weight:600;">${escapeHtml(req.fullName)}</strong>
-                    <div class="meta-inline">
-                      <span>${escapeHtml(req.reason)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>Enviada em ${escapeHtml(formatDateBR(req.createdAt))}</span>
-                    </div>
-                  </div>
-                  <span class="status-text status-recusada">Recusada</span>
-                </div>
-                <div class="stack-sm" style="gap:3px; font-size:12px; color:var(--text-secondary);">
-                  ${req.phone || req.email ? `<div>Contato: ${escapeHtml(req.phone || '—')}${req.email ? ` · ${escapeHtml(req.email)}` : ''}</div>` : ''}
-                  ${req.decisionNote ? `<div style="color:var(--text-primary);">Parecer: ${escapeHtml(req.decisionNote)}</div>` : ''}
-                </div>
-                ${
-                  canDecide && !req.isFromProfile
-                    ? `<div class="row-wrap" style="padding-top:4px;">
-                        <button type="button" class="btn btn-green btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="aprovada">
-                          ${icon('check', 14)}
-                          <span>Aprovar</span>
-                        </button>
-                      </div>`
-                    : ''
-                }
-              </div>
-            `
-              )
-              .join('')}
-          </div>
-        </div>
-      </details>
-    `
-        : ''
-    }
+    ${isLeadership ? `<div id="recent-rejected-section">${renderRecentlyRejectedInnerHtml(recentRejected)}</div>` : ''}
   `;
 }
 
@@ -6056,6 +6173,7 @@ function renderApp() {
 
   renderModal();
   initHeroCarousel();
+  syncRejectedExpiryTimer();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -6217,6 +6335,7 @@ async function handleClick(event) {
     }
     const id = String(target.dataset.id || '');
     const emailKey = String(target.dataset.email || '').trim().toLowerCase();
+    const refusedIso = new Date().toISOString();
     let updatedProfile = null;
     const nextList = (appState.emailPermissions || []).map((p) => {
       const match =
@@ -6227,18 +6346,39 @@ async function handleClick(event) {
           ...p,
           status_aprovacao: 'recusado',
           ativo: false,
+          recusado_em: refusedIso,
         };
         return updatedProfile;
       }
       return p;
     });
     if (!updatedProfile) return;
-    persist({ ...appState, emailPermissions: nextList });
     if (ui.authUser) {
-      notifyRemoteResult(await upsertPerfilAcesso(updatedProfile, getActiveScope().baseRole));
+      target.disabled = true;
+      const remoteRes = await updatePerfilAcesso(updatedProfile, getActiveScope().baseRole);
+      if (!remoteRes?.ok) {
+        target.disabled = false;
+        showToast(remoteRes?.error || 'Erro ao recusar cadastro no Supabase.', 'error');
+        return;
+      }
+      if (remoteRes.row) {
+        updatedProfile = { ...updatedProfile, ...remoteRes.row, recusado_em: remoteRes.row.recusado_em || refusedIso };
+      }
     }
+    const cleanEmail = String(updatedProfile.email || '').trim().toLowerCase();
+    const cleanedList = nextList.map((p) =>
+      (id && String(p.id) === id) ||
+      (cleanEmail && String(p.email || '').trim().toLowerCase() === cleanEmail)
+        ? updatedProfile
+        : p
+    );
+    setRejectedTimestamp('signup', [updatedProfile.email, updatedProfile.id], refusedIso);
+    persist({ ...appState, emailPermissions: cleanedList });
     showToast(`Solicitação de ${updatedProfile.email} recusada.`, 'default');
     renderApp();
+    if (ui.authUser) {
+      await syncFromSupabase(true);
+    }
     return;
   }
 
@@ -7760,25 +7900,55 @@ async function handleSubmit(event) {
       celula_designada_id: cellId,
       ativo: true,
       status_aprovacao: 'aprovado',
+      recusado_em: null,
     };
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    let savedProfile = updatedProfile;
+    if (ui.authUser) {
+      const remoteRes = await updatePerfilAcesso(updatedProfile, getActiveScope().baseRole);
+      if (!remoteRes?.ok) {
+        if (submitBtn) submitBtn.disabled = false;
+        showToast(remoteRes?.error || 'Erro ao aprovar cadastro no Supabase.', 'error');
+        return;
+      }
+      if (remoteRes.row) {
+        savedProfile = {
+          ...updatedProfile,
+          ...remoteRes.row,
+          status_aprovacao: 'aprovado',
+          ativo: true,
+        };
+      }
+    }
+    const savedEmail = String(savedProfile.email || '').trim().toLowerCase();
+    const savedId = String(savedProfile.id || '').trim();
+    const savedUserId = String(savedProfile.user_id || '').trim();
     const nextList = list.filter((p, idx) => {
       if (idx === matchIdx) return true;
-      return String(p.email || '').trim().toLowerCase() !== updatedProfile.email;
+      const pEmail = String(p.email || '').trim().toLowerCase();
+      const pId = String(p.id || '').trim();
+      const pUserId = String(p.user_id || '').trim();
+      if (savedEmail && pEmail === savedEmail) return false;
+      if (savedId && pId === savedId) return false;
+      if (savedUserId && pUserId === savedUserId) return false;
+      return true;
     });
     const finalIdx = nextList.findIndex((p) => p === existing);
-    if (finalIdx >= 0) nextList[finalIdx] = updatedProfile;
+    if (finalIdx >= 0) nextList[finalIdx] = savedProfile;
 
+    setRejectedTimestamp('signup', [savedProfile.email, savedProfile.id, existing.id], null);
     persist({ ...appState, emailPermissions: nextList });
-    if (ui.authUser) {
-      notifyRemoteResult(await upsertPerfilAcesso(updatedProfile, getActiveScope().baseRole));
-    }
     const roleLabel =
       roleBase === 'membro'
         ? 'Membro'
         : ROLES.find((r) => r.id === roleBase)?.label || roleBase;
     closeModal();
-    showToast(`Cadastro de ${updatedProfile.nome || updatedProfile.email} aprovado como ${roleLabel}.`, 'success');
+    showToast(`Cadastro de ${savedProfile.nome || savedProfile.email} aprovado como ${roleLabel}.`, 'success');
     renderApp();
+    if (ui.authUser) {
+      await syncFromSupabase(true);
+    }
     return;
   }
 
@@ -8436,17 +8606,36 @@ async function handleSubmit(event) {
     const decisionNote = String(data.get('decisionNote') || '').trim();
     const decisionId = ui.modal.id;
     const decisionStatus = ui.modal.decision;
+    const isRejected = decisionStatus === 'recusada';
+    const refusedIso = isRejected ? new Date().toISOString() : null;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    let isRemoteUpdated = false;
+    if (ui.authUser) {
+      if (submitBtn) submitBtn.disabled = true;
+      const remoteRes = await updateSolicitacaoMembro(decisionId, {
+        status: decisionStatus,
+        decisionNote,
+        recusado_em: refusedIso,
+      });
+      if (!remoteRes?.ok) {
+        if (submitBtn) submitBtn.disabled = false;
+        showToast(remoteRes?.error || 'Erro ao atualizar solicitação no Supabase.', 'error');
+        return;
+      }
+      isRemoteUpdated = !remoteRes.localOnly;
+    }
+    setRejectedTimestamp('req', decisionId, refusedIso);
     const membershipRequests = appState.membershipRequests.map((r) =>
-      r.id === decisionId ? { ...r, status: decisionStatus, decisionNote } : r
+      r.id === decisionId ? { ...r, status: decisionStatus, decisionNote, recusado_em: refusedIso } : r
     );
     persist({ ...appState, membershipRequests });
-    if (ui.authUser) {
-      notifyRemoteResult(await updateSolicitacaoMembro(decisionId, { status: decisionStatus, decisionNote }));
-    }
     const msg = decisionStatus === 'aprovada' ? 'Solicitação aprovada.' : 'Solicitação recusada.';
     closeModal();
     showToast(msg, 'success');
     renderApp();
+    if (isRemoteUpdated) {
+      await syncFromSupabase(true);
+    }
     return;
   }
 

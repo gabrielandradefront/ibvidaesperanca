@@ -123,9 +123,16 @@ function enqueueOfflineWrite(meta) {
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const missingRecusadoEmTables = new Set();
 
 function isUuid(value) {
   return UUID_REGEX.test(String(value || '').trim());
+}
+
+function isMissingColumnError(message, columnName) {
+  const m = String(message || '').toLowerCase();
+  const col = String(columnName || '').toLowerCase();
+  return Boolean(col) && m.includes(col) && (m.includes('column') || m.includes('schema cache') || m.includes('does not exist'));
 }
 
 async function executeQueuedOperation(client, item) {
@@ -429,6 +436,8 @@ function mapPerfilRow(row) {
     status_aprovacao,
     nome: String(row.nome ?? row.full_name ?? '').trim(),
     createdAt,
+    recusado_em: row.recusado_em || null,
+    updatedAt: row.updated_at || null,
   };
 }
 
@@ -899,6 +908,8 @@ function mapSolicitacaoFromRemote(row) {
     status: row.status ?? 'pendente',
     createdAt: row.created_at ? String(row.created_at).slice(0, 10) : row.data ?? '',
     decisionNote: row.parecer ?? row.decision_note ?? '',
+    recusado_em: row.recusado_em || null,
+    updatedAt: row.updated_at || null,
   };
 }
 
@@ -1194,14 +1205,138 @@ export async function upsertPerfilAcesso(perfil, activeBaseRole) {
   if (perfil.id && isUuid(perfil.id)) {
     payload.id = String(perfil.id).trim();
   }
+  const shouldSendRecusadoEm =
+    perfil.recusado_em !== undefined && !missingRecusadoEmTables.has('perfis_acesso');
+  if (shouldSendRecusadoEm) {
+    payload.recusado_em = perfil.recusado_em || null;
+  }
   if (!email) {
     return { ok: false, error: 'E-mail inválido para salvar perfil.' };
   }
-  return safeWrite(
+  const res = await safeWrite(
     'perfis_acesso',
     (client) => client.from('perfis_acesso').upsert(payload, { onConflict: 'email' }),
     { table: 'perfis_acesso', action: 'upsert', payload, options: { onConflict: 'email' }, key: email }
   );
+  if (!res.ok && shouldSendRecusadoEm && isMissingColumnError(res.error, 'recusado_em')) {
+    missingRecusadoEmTables.add('perfis_acesso');
+    const fallbackPayload = { ...payload };
+    delete fallbackPayload.recusado_em;
+    return safeWrite(
+      'perfis_acesso',
+      (client) => client.from('perfis_acesso').upsert(fallbackPayload, { onConflict: 'email' }),
+      { table: 'perfis_acesso', action: 'upsert', payload: fallbackPayload, options: { onConflict: 'email' }, key: email }
+    );
+  }
+  return res;
+}
+
+/**
+ * Executa UPDATE explícito em `perfis_acesso` por `id` (UUID), `user_id` (UUID) ou `email`.
+ * Retorna o erro real do Supabase ou erro explícito caso nenhuma linha seja atualizada (ex.: RLS).
+ */
+export async function updatePerfilAcesso(perfil, activeBaseRole) {
+  if (activeBaseRole && !['pastor', 'desenvolvedor'].includes(normalizeRoleId(activeBaseRole))) {
+    return { ok: false, error: 'Apenas Pastores e Desenvolvedores podem gerenciar perfis de acesso.' };
+  }
+  const role_base = normalizeRoleId(perfil?.baseRole ?? perfil?.role_base);
+  const rawSector = String(perfil?.sector ?? perfil?.setor_designado ?? '').trim();
+  const rawCellId = String(perfil?.cellId ?? perfil?.celula_designada_id ?? '').trim();
+  const ativo = perfil?.ativo !== false;
+  const status_aprovacao = normalizeApprovalStatus(
+    perfil?.status_aprovacao ?? perfil?.approvalStatus,
+    ativo
+  );
+  if (status_aprovacao === 'aprovado' && role_base === 'supervisor' && !SECTORS.includes(rawSector)) {
+    return { ok: false, error: 'Setor designado obrigatório para Supervisor (Azul, Verde ou Vermelho).' };
+  }
+  if (status_aprovacao === 'aprovado' && role_base === 'lider') {
+    if (!SECTORS.includes(rawSector)) {
+      return { ok: false, error: 'Setor designado obrigatório para Líder (Azul, Verde ou Vermelho).' };
+    }
+    if (!rawCellId) {
+      return { ok: false, error: 'Célula designada obrigatória para Líder.' };
+    }
+  }
+
+  const cleanId = String(perfil?.id || '').trim();
+  const cleanUserId = String(perfil?.user_id || '').trim();
+  const email = String(perfil?.email || '').trim().toLowerCase();
+
+  let matchColumn = '';
+  let matchValue = '';
+  if (isUuid(cleanId)) {
+    matchColumn = 'id';
+    matchValue = cleanId;
+  } else if (isUuid(cleanUserId)) {
+    matchColumn = 'user_id';
+    matchValue = cleanUserId;
+  } else if (email) {
+    matchColumn = 'email';
+    matchValue = email;
+  } else {
+    return { ok: false, error: 'Identificador inválido para atualizar o perfil em perfis_acesso.' };
+  }
+
+  const payload = {
+    status_aprovacao,
+    ativo: status_aprovacao === 'aprovado' ? ativo : false,
+    role_base,
+    setor_designado: role_base === 'supervisor' || role_base === 'lider' ? rawSector || null : null,
+    celula_designada_id: role_base === 'lider' ? rawCellId || null : null,
+  };
+  const shouldSendRecusadoEm =
+    perfil?.recusado_em !== undefined && !missingRecusadoEmTables.has('perfis_acesso');
+  if (shouldSendRecusadoEm) {
+    payload.recusado_em = perfil.recusado_em || null;
+  }
+
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase. Tente novamente.' };
+  }
+
+  const runUpdate = async (dataToSend) => {
+    let query = client.from('perfis_acesso').update(dataToSend);
+    query =
+      matchColumn === 'email'
+        ? query.ilike('email', matchValue)
+        : query.eq(matchColumn, matchValue);
+    return query.select('*').maybeSingle();
+  };
+
+  try {
+    let { data, error } = await runUpdate(payload);
+    if (error && shouldSendRecusadoEm && isMissingColumnError(error.message, 'recusado_em')) {
+      missingRecusadoEmTables.add('perfis_acesso');
+      const fallbackPayload = { ...payload };
+      delete fallbackPayload.recusado_em;
+      ({ data, error } = await runUpdate(fallbackPayload));
+    }
+    if (error) {
+      const offline = isNetworkError(error.message);
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: error.message };
+      return { ok: false, offline, error: error.message };
+    }
+    if (!data) {
+      const msg =
+        'Nenhum perfil atualizado no Supabase. Verifique permissões (RLS) ou recarregue a lista.';
+      lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: msg };
+      return { ok: false, offline: false, error: msg };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    return { ok: true, offline: false, row: mapPerfilRow(data) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro ao atualizar perfil no Supabase.';
+    const offline = isNetworkError(msg);
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, error: msg };
+  }
 }
 
 export async function deletePerfilAcesso(idOrEmail) {
@@ -1347,11 +1482,27 @@ export async function updateSolicitacaoMembro(id, patch) {
     status: patch.status,
     parecer: patch.decisionNote || '',
   };
-  return safeWrite(
+  const shouldSendRecusadoEm =
+    patch.recusado_em !== undefined && !missingRecusadoEmTables.has('solicitacoes_membro');
+  if (shouldSendRecusadoEm) {
+    payload.recusado_em = patch.recusado_em || null;
+  }
+  const res = await safeWrite(
     'solicitacoes_membro',
     (client) => client.from('solicitacoes_membro').update(payload).eq('id', cleanId),
     { table: 'solicitacoes_membro', action: 'update', payload, matchColumn: 'id', matchValue: cleanId, key: cleanId }
   );
+  if (!res.ok && shouldSendRecusadoEm && isMissingColumnError(res.error, 'recusado_em')) {
+    missingRecusadoEmTables.add('solicitacoes_membro');
+    const fallbackPayload = { ...payload };
+    delete fallbackPayload.recusado_em;
+    return safeWrite(
+      'solicitacoes_membro',
+      (client) => client.from('solicitacoes_membro').update(fallbackPayload).eq('id', cleanId),
+      { table: 'solicitacoes_membro', action: 'update', payload: fallbackPayload, matchColumn: 'id', matchValue: cleanId, key: cleanId }
+    );
+  }
+  return res;
 }
 
 export async function insertFonteRenda(nome) {
