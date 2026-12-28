@@ -5479,8 +5479,8 @@ function renderModal() {
             <h2 class="modal-title" id="modal-title-approve-signup">Aprovar cadastro</h2>
             <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
           </div>
-          <form id="form-approve-signup" class="stack-md">
-            <input type="hidden" name="id" value="${escapeHtml(String(targetProfile.id || ''))}" />
+          <form id="form-approve-signup" class="stack-md" novalidate>
+            <input type="hidden" name="profileId" value="${escapeHtml(String(targetProfile.id || ''))}" />
             <input type="hidden" name="email" value="${escapeHtml(targetProfile.email)}" />
             <div class="summary-meta-box" style="padding:10px 12px; border:1px solid var(--border-hairline); border-radius:var(--radius-control); background:var(--bg-subtle);">
               <strong style="display:block; font-size:14px; color:var(--text-primary);">${escapeHtml(displayName)}</strong>
@@ -5520,7 +5520,7 @@ function renderModal() {
 
             <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
               <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
-              <button type="submit" class="btn btn-primary">
+              <button type="button" class="btn btn-primary" data-action="confirm-approve-signup">
                 ${icon('check', 15)}
                 <span>Confirmar aprovação</span>
               </button>
@@ -6325,6 +6325,14 @@ async function handleClick(event) {
       cellId: '',
     };
     renderModal();
+    return;
+  }
+
+  if (action === 'confirm-approve-signup') {
+    const form = document.getElementById('form-approve-signup');
+    if (form instanceof HTMLFormElement) {
+      await submitApproveSignup(form, target);
+    }
     return;
   }
 
@@ -7736,9 +7744,130 @@ function handleInput(event) {
   }
 }
 
+async function submitApproveSignup(form, triggerBtn = null) {
+  if (!canManageLeadership()) {
+    showToast('Apenas Pastores e Desenvolvedores podem aprovar cadastros.', 'error');
+    return;
+  }
+  const data = new FormData(form);
+  const id = String(data.get('profileId') || ui.modal?.id || '').trim();
+  const emailKey = String(data.get('email') || ui.modal?.email || '').trim().toLowerCase();
+  const roleBase = normalizeRoleId(String(data.get('roleBase') || 'membro'));
+  const rawSector = String(data.get('sector') || '').trim();
+  const rawCellId = String(data.get('cellId') || '').trim();
+
+  if (roleBase === 'supervisor' && !SECTORS.includes(rawSector)) {
+    showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
+    return;
+  }
+  if (roleBase === 'lider') {
+    if (!SECTORS.includes(rawSector)) {
+      showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Líder.', 'error');
+      return;
+    }
+    const validCell = appState.cells.find((c) => c.id === rawCellId && c.sector === rawSector);
+    if (!validCell) {
+      showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
+      return;
+    }
+  }
+
+  const sector = roleBase === 'supervisor' || roleBase === 'lider' ? rawSector : null;
+  const cellId = roleBase === 'lider' ? rawCellId : null;
+  const list = appState.emailPermissions || [];
+  const matchIdx = list.findIndex(
+    (p) =>
+      (id && String(p.id) === id) ||
+      (emailKey && String(p.email || '').trim().toLowerCase() === emailKey)
+  );
+  if (matchIdx < 0) {
+    closeModal();
+    return;
+  }
+
+  const existing = list[matchIdx];
+  const updatedProfile = {
+    ...existing,
+    email: String(existing.email || emailKey).trim().toLowerCase(),
+    baseRole: roleBase,
+    role_base: roleBase,
+    sector,
+    setor_designado: sector,
+    cellId,
+    celula_designada_id: cellId,
+    ativo: true,
+    status_aprovacao: 'aprovado',
+    recusado_em: null,
+  };
+  const btn =
+    triggerBtn ||
+    form.querySelector('[data-action="confirm-approve-signup"]') ||
+    form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  let savedProfile = updatedProfile;
+  if (ui.authUser) {
+    const remoteRes = await updatePerfilAcesso(updatedProfile, getActiveScope().baseRole);
+    if (
+      !remoteRes?.ok ||
+      !remoteRes.row ||
+      remoteRes.row.status_aprovacao !== 'aprovado'
+    ) {
+      if (btn) btn.disabled = false;
+      showToast(
+        remoteRes?.error ||
+          'Nenhuma linha foi atualizada no Supabase (verifique o ID ou permissão RLS)',
+        'error'
+      );
+      return;
+    }
+    savedProfile = {
+      ...updatedProfile,
+      ...remoteRes.row,
+      status_aprovacao: 'aprovado',
+      ativo: true,
+      recusado_em: null,
+    };
+  }
+  const savedEmail = String(savedProfile.email || '').trim().toLowerCase();
+  const savedId = String(savedProfile.id || '').trim();
+  const savedUserId = String(savedProfile.user_id || '').trim();
+  const nextList = list.filter((p, idx) => {
+    if (idx === matchIdx) return true;
+    const pEmail = String(p.email || '').trim().toLowerCase();
+    const pId = String(p.id || '').trim();
+    const pUserId = String(p.user_id || '').trim();
+    if (savedEmail && pEmail === savedEmail) return false;
+    if (savedId && pId === savedId) return false;
+    if (savedUserId && pUserId === savedUserId) return false;
+    return true;
+  });
+  const finalIdx = nextList.findIndex((p) => p === existing);
+  if (finalIdx >= 0) nextList[finalIdx] = savedProfile;
+
+  setRejectedTimestamp('signup', [savedProfile.email, savedProfile.id, existing.id], null);
+  persist({ ...appState, emailPermissions: nextList });
+  const roleLabel =
+    roleBase === 'membro'
+      ? 'Membro'
+      : ROLES.find((r) => r.id === roleBase)?.label || roleBase;
+  closeModal();
+  showToast(`Cadastro de ${savedProfile.nome || savedProfile.email} aprovado como ${roleLabel}.`, 'success');
+  renderApp();
+  if (ui.authUser) {
+    await syncFromSupabase(true);
+  }
+}
+
 async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
+  const formId = form.getAttribute('id') || '';
+
+  if (formId === 'form-approve-signup') {
+    event.preventDefault();
+    await submitApproveSignup(form);
+    return;
+  }
 
   if (form.id === 'form-supabase-signup') {
     event.preventDefault();
@@ -7843,119 +7972,6 @@ async function handleSubmit(event) {
     renderApp();
     await syncFromSupabase(true);
     renderApp();
-    return;
-  }
-
-  if (form.id === 'form-approve-signup') {
-    event.preventDefault();
-    if (!canManageLeadership()) {
-      showToast('Apenas Pastores e Desenvolvedores podem aprovar cadastros.', 'error');
-      return;
-    }
-    const data = new FormData(form);
-    const id = String(data.get('id') || '').trim();
-    const emailKey = String(data.get('email') || '').trim().toLowerCase();
-    const roleBase = normalizeRoleId(String(data.get('roleBase') || 'membro'));
-    const rawSector = String(data.get('sector') || '').trim();
-    const rawCellId = String(data.get('cellId') || '').trim();
-
-    if (roleBase === 'supervisor' && !SECTORS.includes(rawSector)) {
-      showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
-      return;
-    }
-    if (roleBase === 'lider') {
-      if (!SECTORS.includes(rawSector)) {
-        showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Líder.', 'error');
-        return;
-      }
-      const validCell = appState.cells.find((c) => c.id === rawCellId && c.sector === rawSector);
-      if (!validCell) {
-        showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
-        return;
-      }
-    }
-
-    const sector = roleBase === 'supervisor' || roleBase === 'lider' ? rawSector : null;
-    const cellId = roleBase === 'lider' ? rawCellId : null;
-    const list = appState.emailPermissions || [];
-    const matchIdx = list.findIndex(
-      (p) =>
-        (id && String(p.id) === id) ||
-        (emailKey && String(p.email || '').trim().toLowerCase() === emailKey)
-    );
-    if (matchIdx < 0) {
-      closeModal();
-      return;
-    }
-
-    const existing = list[matchIdx];
-    const updatedProfile = {
-      ...existing,
-      email: String(existing.email || emailKey).trim().toLowerCase(),
-      baseRole: roleBase,
-      role_base: roleBase,
-      sector,
-      setor_designado: sector,
-      cellId,
-      celula_designada_id: cellId,
-      ativo: true,
-      status_aprovacao: 'aprovado',
-      recusado_em: null,
-    };
-    const submitBtn = form.querySelector('button[type="submit"]');
-    if (submitBtn) submitBtn.disabled = true;
-    let savedProfile = updatedProfile;
-    if (ui.authUser) {
-      const remoteRes = await updatePerfilAcesso(updatedProfile, getActiveScope().baseRole);
-      if (
-        !remoteRes?.ok ||
-        !remoteRes.row ||
-        remoteRes.row.status_aprovacao !== 'aprovado'
-      ) {
-        if (submitBtn) submitBtn.disabled = false;
-        showToast(
-          remoteRes?.error ||
-            'Nenhuma linha foi atualizada no Supabase (verifique o ID ou permissão RLS)',
-          'error'
-        );
-        return;
-      }
-      savedProfile = {
-        ...updatedProfile,
-        ...remoteRes.row,
-        status_aprovacao: 'aprovado',
-        ativo: true,
-        recusado_em: null,
-      };
-    }
-    const savedEmail = String(savedProfile.email || '').trim().toLowerCase();
-    const savedId = String(savedProfile.id || '').trim();
-    const savedUserId = String(savedProfile.user_id || '').trim();
-    const nextList = list.filter((p, idx) => {
-      if (idx === matchIdx) return true;
-      const pEmail = String(p.email || '').trim().toLowerCase();
-      const pId = String(p.id || '').trim();
-      const pUserId = String(p.user_id || '').trim();
-      if (savedEmail && pEmail === savedEmail) return false;
-      if (savedId && pId === savedId) return false;
-      if (savedUserId && pUserId === savedUserId) return false;
-      return true;
-    });
-    const finalIdx = nextList.findIndex((p) => p === existing);
-    if (finalIdx >= 0) nextList[finalIdx] = savedProfile;
-
-    setRejectedTimestamp('signup', [savedProfile.email, savedProfile.id, existing.id], null);
-    persist({ ...appState, emailPermissions: nextList });
-    const roleLabel =
-      roleBase === 'membro'
-        ? 'Membro'
-        : ROLES.find((r) => r.id === roleBase)?.label || roleBase;
-    closeModal();
-    showToast(`Cadastro de ${savedProfile.nome || savedProfile.email} aprovado como ${roleLabel}.`, 'success');
-    renderApp();
-    if (ui.authUser) {
-      await syncFromSupabase(true);
-    }
     return;
   }
 
