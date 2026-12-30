@@ -515,7 +515,7 @@ function canDownloadMetrics() {
   );
 }
 
-function renderDownloadMetricsButton(scopeOverride = '', label = 'Baixar métricas (CSV)') {
+function renderDownloadMetricsButton(scopeOverride = '', label = 'Exportar planilha (.xlsx)') {
   if (!canDownloadMetrics()) return '';
   return `<button type="button" class="btn-csv-discreet" data-action="download-metrics-csv" data-scope="${escapeHtml(scopeOverride)}">
     ${icon('download', 14)}
@@ -554,9 +554,9 @@ function triggerCsvDownload(fileName, rows) {
   URL.revokeObjectURL(url);
 }
 
-function exportMetricsCsv(requestedScope = '') {
+async function exportMetricsCsv(requestedScope = '', triggerBtn = null) {
   if (!canDownloadMetrics()) {
-    showToast('Download de métricas não disponível neste nível.', 'error');
+    showToast('Download de planilhas não disponível neste nível.', 'error');
     return;
   }
 
@@ -565,243 +565,153 @@ function exportMetricsCsv(requestedScope = '') {
   const allowedScope =
     requestedScope === 'sistema' && activeScope.baseRole === 'desenvolvedor'
       ? 'sistema'
-      : ui.role;
+      : requestedScope === 'financeiro' && baseLevel >= getRoleLevel('financeiro')
+        ? 'financeiro'
+        : requestedScope === 'pastor' && baseLevel >= getRoleLevel('pastor')
+          ? 'pastor'
+          : ui.role;
 
   const stamp = todayIso();
+  if (triggerBtn instanceof HTMLButtonElement) {
+    triggerBtn.disabled = true;
+  }
 
-  if (allowedScope === 'lider') {
-    const scopedCells = getScopedCells();
-    const cell = scopedCells.find((c) => c.id === ui.leaderCellId) || scopedCells[0];
-    if (!cell) {
-      showToast('Nenhuma célula disponível para exportar.', 'error');
+  try {
+    showToast('Gerando planilha (.xlsx)...', 'info');
+    const xlsx = await import('./xlsx-export.js');
+
+    if (allowedScope === 'lider') {
+      const scopedCells = getScopedCells();
+      const cell = scopedCells.find((c) => c.id === ui.leaderCellId) || scopedCells[0];
+      if (!cell) {
+        showToast('Nenhuma célula disponível para exportar.', 'error');
+        return;
+      }
+      const summary = getCellSummary(cell);
+      const safeName = String(cell.name || 'celula').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      await xlsx.exportCellWorkbook({
+        cell,
+        meetings: getSortedMeetings(cell),
+        alerts: summary.alerts || [],
+        fileName: `ibve-celula-${safeName}-${stamp}.xlsx`,
+      });
+      showToast('Planilha da célula exportada (.xlsx).', 'success');
       return;
     }
-    const summary = getCellSummary(cell);
-    const rows = [
-      ['MÉTRICAS DA CÉLULA', cell.name],
-      ['Data de exportação', formatDateBR(stamp)],
-      ['Setor', cell.sector],
-      ['Bairro', cell.neighborhood || ''],
-      ['Líder', cell.leaderName || ''],
-      ['Membros fixos', cell.fixedMembers ?? 0],
-      ['Última presença', summary.latestPresent !== null ? summary.latestPresent : '—'],
-      ['Alertas ativos', summary.alerts.map((a) => a.label).join(' | ') || 'Nenhum'],
-      [],
-      ['HISTÓRICO DE ENCONTROS'],
-      ['Data', 'Membros Fixos', 'Presentes', 'Observações'],
-      ...[...getSortedMeetings(cell)].reverse().map((m) => [
-        formatDateBR(m.date),
-        m.fixedMembers ?? cell.fixedMembers ?? 0,
-        m.present ?? 0,
-        m.notes || '',
-      ]),
-    ];
-    const safeName = String(cell.name || 'celula').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    triggerCsvDownload(`ibve-celula-${safeName}-${stamp}.csv`, rows);
-    showToast('Métricas da célula exportadas em CSV.', 'success');
-    return;
-  }
 
-  if (allowedScope === 'supervisor' && baseLevel >= getRoleLevel('supervisor')) {
-    const lockedSector = getLockedSector();
-    const scopedCells = getScopedCells();
-    const effectiveSector = lockedSector || ui.supervisorSector;
-    const cells = lockedSector
-      ? scopedCells
-      : effectiveSector === 'Todos'
+    if (allowedScope === 'supervisor' && baseLevel >= getRoleLevel('supervisor')) {
+      const lockedSector = getLockedSector();
+      const scopedCells = getScopedCells();
+      const effectiveSector = lockedSector || ui.supervisorSector;
+      const cells = lockedSector
         ? scopedCells
-        : scopedCells.filter((c) => c.sector === effectiveSector);
-    const sectorAlerts = collectAllAlerts(cells);
-    const totalFixed = cells.reduce((s, c) => s + Number(c.fixedMembers || 0), 0);
-    const totalPresent = cells.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0);
-    const sectorLabel = lockedSector || effectiveSector || 'Todos';
-
-    const rows = [
-      ['MÉTRICAS DO SETOR', sectorLabel],
-      ['Data de exportação', formatDateBR(stamp)],
-      ['Total de células', cells.length],
-      ['Total de membros fixos', totalFixed],
-      ['Última presença somada', totalPresent],
-      ['Alertas ativos', sectorAlerts.length],
-      [],
-      ['CÉLULAS'],
-      ['Célula', 'Setor', 'Bairro', 'Líder', 'Membros Fixos', 'Última Presença', 'Alertas'],
-      ...cells.map((c) => {
-        const s = getCellSummary(c);
-        return [
-          c.name,
-          c.sector,
-          c.neighborhood || '',
-          c.leaderName || '',
-          c.fixedMembers ?? 0,
-          s.latestPresent !== null ? s.latestPresent : '—',
-          s.alerts.map((a) => a.label).join(' | ') || 'Nenhum',
-        ];
-      }),
-    ];
-    triggerCsvDownload(`ibve-setor-${String(sectorLabel).toLowerCase()}-${stamp}.csv`, rows);
-    showToast(`Métricas do setor ${sectorLabel} exportadas em CSV.`, 'success');
-    return;
-  }
-
-  if (allowedScope === 'financeiro' && baseLevel >= getRoleLevel('financeiro')) {
-    const selectedPeriod = ui.financePeriod && ui.financePeriod !== 'todos' ? ui.financePeriod : 'todos';
-    const allTxs = [...appState.financeTransactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    const txs =
-      selectedPeriod === 'todos'
-        ? allTxs
-        : allTxs.filter((t) => String(t.date || '').slice(0, 7) === selectedPeriod);
-    const periodLabel = selectedPeriod === 'todos' ? 'Todos os períodos' : formatMonthYearLabel(selectedPeriod);
-    const totals = computeFinanceTotals(txs);
-    const fixedTotal = txs.filter((t) => t.type === 'saida' && t.costType === 'fixo').reduce((s, t) => s + Number(t.amount || 0), 0);
-    const flexTotal = txs.filter((t) => t.type === 'saida' && t.costType !== 'fixo').reduce((s, t) => s + Number(t.amount || 0), 0);
-
-    const byCategory = new Map();
-    for (const tx of txs) {
-      const key = `${tx.type === 'entrada' ? 'Entrada' : 'Saída'}|${tx.category || 'Sem categoria'}`;
-      byCategory.set(key, (byCategory.get(key) || 0) + Number(tx.amount || 0));
+        : effectiveSector === 'Todos'
+          ? scopedCells
+          : scopedCells.filter((c) => c.sector === effectiveSector);
+      const sectorLabel = lockedSector || effectiveSector || 'Todos';
+      await xlsx.exportSectorWorkbook({
+        sectorLabel,
+        cells,
+        getSummary: (c) => getCellSummary(c),
+        fileName: `ibve-setor-${String(sectorLabel).toLowerCase()}-${stamp}.xlsx`,
+      });
+      showToast(`Planilha do setor ${sectorLabel} exportada (.xlsx).`, 'success');
+      return;
     }
 
-    const rows = [
-      ['RESUMO FINANCEIRO IBVE'],
-      ['Data de exportação', formatDateBR(stamp)],
-      ['Período selecionado', periodLabel],
-      ['Total Entradas (R$)', formatCsvNumber(totals.income)],
-      ['Total Saídas (R$)', formatCsvNumber(totals.expense)],
-      ['Saídas Fixas (R$)', formatCsvNumber(fixedTotal)],
-      ['Saídas Flexíveis (R$)', formatCsvNumber(flexTotal)],
-      ['Saldo do período (R$)', formatCsvNumber(totals.balance)],
-      [],
-      ['TOTAIS POR CATEGORIA / FONTE'],
-      ['Tipo', 'Categoria / Fonte', 'Total (R$)'],
-      ...[...byCategory.entries()].map(([key, val]) => {
-        const [tipo, cat] = key.split('|');
-        return [tipo, cat, formatCsvNumber(val)];
-      }),
-      [],
-      ['HISTÓRICO DE LANÇAMENTOS'],
-      ['Data', 'Tipo', 'Natureza', 'Categoria / Fonte', 'Forma de Pagamento', 'Descrição', 'Valor (R$)', 'Comprovante'],
-      ...txs.map((t) => [
-        formatDateBR(t.date),
-        t.type === 'entrada' ? 'Entrada' : 'Saída',
-        t.type === 'saida' ? (t.costType === 'fixo' ? 'Gasto fixo' : 'Gasto flexível') : '—',
-        t.category || '',
-        t.paymentMethod || '—',
-        t.description || '',
-        formatCsvNumber(t.type === 'entrada' ? t.amount : -Number(t.amount || 0)),
-        t.receipt?.fileName || (t.receipt?.storagePath ? 'PDF anexado' : 'Sem anexo'),
-      ]),
-    ];
-    const fileSuffix = selectedPeriod === 'todos' ? stamp : `${selectedPeriod}-${stamp}`;
-    triggerCsvDownload(`ibve-financeiro-${fileSuffix}.csv`, rows);
-    showToast(
-      selectedPeriod === 'todos'
-        ? 'Métricas financeiras exportadas em CSV.'
-        : `Métricas de ${periodLabel} exportadas em CSV.`,
-      'success'
-    );
-    return;
-  }
-
-  if (
-    (allowedScope === 'pastor' && baseLevel >= getRoleLevel('pastor')) ||
-    (allowedScope === 'sistema' && baseLevel >= getRoleLevel('desenvolvedor')) ||
-    (allowedScope === 'desenvolvedor' && baseLevel >= getRoleLevel('desenvolvedor'))
-  ) {
-    const isSystem = allowedScope === 'sistema' || allowedScope === 'desenvolvedor';
-    const totalFixed = appState.cells.reduce((s, c) => s + Number(c.fixedMembers || 0), 0);
-    const totalPresent = appState.cells.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0);
-    const allAlerts = collectAllAlerts(appState.cells);
-    const totals = computeFinanceTotals(appState.financeTransactions);
-    const unifiedMembers = getUnifiedMembershipRecords();
-    const memCounts = {
-      total: unifiedMembers.length,
-      pendente: unifiedMembers.filter((r) => r.status === 'pendente').length,
-      aprovada: unifiedMembers.filter((r) => r.status === 'aprovada').length,
-      recusada: unifiedMembers.filter((r) => r.status === 'recusada').length,
-    };
-
-    const rows = [
-      [isSystem ? 'MÉTRICAS CONSOLIDADAS DO SISTEMA IBVE' : 'VISÃO CONSOLIDADA PASTORAL IBVE'],
-      ['Data de exportação', formatDateBR(stamp)],
-      ['Total de células', appState.cells.length],
-      ['Membros fixos em células', totalFixed],
-      ['Última presença total', totalPresent],
-      ['Alertas ativos', allAlerts.length],
-      ['Solicitações de membresia (total)', memCounts.total],
-      ['Membresia pendentes', memCounts.pendente],
-      ['Membresia aprovadas', memCounts.aprovada],
-      ['Membresia recusadas', memCounts.recusada],
-      ['Saldo financeiro atual (R$)', formatCsvNumber(totals.balance)],
-      [],
-      ['RESUMO POR SETOR'],
-      ['Setor', 'Células', 'Membros Fixos', 'Última Presença', 'Alertas'],
-      ...SECTORS.map((sec) => {
-        const list = appState.cells.filter((c) => c.sector === sec);
-        return [
-          sec,
-          list.length,
-          list.reduce((s, c) => s + Number(c.fixedMembers || 0), 0),
-          list.reduce((s, c) => s + (getCellSummary(c).latestPresent || 0), 0),
-          collectAllAlerts(list).length,
-        ];
-      }),
-      [],
-      ['CÉLULAS E LIDERANÇA'],
-      ['Célula', 'Setor', 'Bairro', 'Líder', 'Membros Fixos', 'Última Presença', 'Alertas'],
-      ...appState.cells.map((c) => {
-        const s = getCellSummary(c);
-        return [
-          c.name,
-          c.sector,
-          c.neighborhood || '',
-          c.leaderName || '',
-          c.fixedMembers ?? 0,
-          s.latestPresent !== null ? s.latestPresent : '—',
-          s.alerts.map((a) => a.label).join(' | ') || 'Nenhum',
-        ];
-      }),
-      [],
-      ['MEMBROS E SOLICITAÇÕES DE MEMBRESIA'],
-      ['Nome', 'E-mail', 'Função', 'Telefone', 'Motivo', 'Célula / Setor', 'Data', 'Status'],
-      ...unifiedMembers.map((r) => [
-        r.fullName,
-        r.email || '',
-        r.roleLabel || 'Membro',
-        r.phone || '',
-        r.reason || '',
-        r.cellInterest || r.originChurch || '',
-        formatDateBR(r.createdAt),
-        r.status,
-      ]),
-    ];
-
-    if (isSystem) {
-      rows.push(
-        [],
-        ['RESUMO DE PERFIS DE ACESSO'],
-        ['Papel Base', 'Quantidade', 'Ativos'],
-        ...ROLES.map((role) => {
-          const list = (appState.emailPermissions || []).filter(
-            (p) => normalizeRoleId(p.baseRole) === role.id
-          );
-          return [role.label, list.length, list.filter((p) => p.ativo !== false).length];
-        })
+    if (allowedScope === 'financeiro' && baseLevel >= getRoleLevel('financeiro')) {
+      const selectedPeriod =
+        ui.financePeriod && ui.financePeriod !== 'todos' ? ui.financePeriod : 'todos';
+      const allTxs = [...(appState.financeTransactions || [])].sort((a, b) =>
+        String(b.date).localeCompare(String(a.date))
       );
+      const periodTxs =
+        selectedPeriod === 'todos'
+          ? allTxs
+          : allTxs.filter((t) => String(t.date || '').slice(0, 7) === selectedPeriod);
+      const typeFiltered =
+        ui.financeFilter === 'todos'
+          ? periodTxs
+          : periodTxs.filter((t) => t.type === ui.financeFilter);
+      const activeCc =
+        ui.financeCostCenterFilter && ui.financeCostCenterFilter !== 'todos'
+          ? ui.financeCostCenterFilter
+          : 'todos';
+      const txs =
+        activeCc === 'todos'
+          ? typeFiltered
+          : typeFiltered.filter((t) => getTxCostCenter(t) === activeCc);
+
+      const periodLabel =
+        selectedPeriod === 'todos' ? 'Todos os períodos' : formatMonthYearLabel(selectedPeriod);
+      const typeLabel =
+        ui.financeFilter === 'entrada'
+          ? 'Apenas Entradas'
+          : ui.financeFilter === 'saida'
+            ? 'Apenas Saídas'
+            : 'Entradas e Saídas';
+      const ccLabel = activeCc === 'todos' ? 'Todos os centros de custo' : `Centro: ${activeCc}`;
+      const fileSuffix = selectedPeriod === 'todos' ? stamp : `${selectedPeriod}-${stamp}`;
+
+      await xlsx.exportFinanceWorkbook({
+        transactions: txs,
+        periodLabel,
+        filterSummary: `${typeLabel} · ${ccLabel}`,
+        costCenterOptions: COST_CENTER_OPTIONS,
+        fileName: `ibve-financeiro-${fileSuffix}.xlsx`,
+      });
+      showToast(
+        selectedPeriod === 'todos'
+          ? 'Planilha financeira exportada (.xlsx).'
+          : `Planilha de ${periodLabel} exportada (.xlsx).`,
+        'success'
+      );
+      return;
     }
 
-    triggerCsvDownload(
-      isSystem ? `ibve-metricas-sistema-${stamp}.csv` : `ibve-consolidado-pastoral-${stamp}.csv`,
-      rows
-    );
-    showToast(
-      isSystem ? 'Métricas consolidadas do sistema exportadas em CSV.' : 'Visão consolidada exportada em CSV.',
-      'success'
-    );
-    return;
-  }
+    if (
+      (allowedScope === 'pastor' && baseLevel >= getRoleLevel('pastor')) ||
+      (allowedScope === 'sistema' && baseLevel >= getRoleLevel('desenvolvedor')) ||
+      (allowedScope === 'desenvolvedor' && baseLevel >= getRoleLevel('desenvolvedor'))
+    ) {
+      const isSystem = allowedScope === 'sistema' || allowedScope === 'desenvolvedor';
+      const totals = computeFinanceTotals(appState.financeTransactions);
+      const unifiedMembers = getUnifiedMembershipRecords();
+      const accessProfiles = (appState.emailPermissions || []).map((p) => ({
+        ...p,
+        roleId: normalizeRoleId(p.baseRole),
+      }));
+      await xlsx.exportConsolidatedWorkbook({
+        isSystem,
+        cells: appState.cells || [],
+        sectors: SECTORS,
+        getSummary: (c) => getCellSummary(c),
+        unifiedMembers,
+        accessProfiles,
+        roles: ROLES,
+        financeTotals: totals,
+        fileName: isSystem
+          ? `ibve-metricas-sistema-${stamp}.xlsx`
+          : `ibve-consolidado-pastoral-${stamp}.xlsx`,
+      });
+      showToast(
+        isSystem
+          ? 'Planilha consolidada do sistema exportada (.xlsx).'
+          : 'Planilha pastoral consolidada exportada (.xlsx).',
+        'success'
+      );
+      return;
+    }
 
-  showToast('Sem permissão para exportar este recorte.', 'error');
+    showToast('Sem permissão para exportar este recorte.', 'error');
+  } catch (err) {
+    console.error('[IBVE XLSX Export Error]', err);
+    showToast(err?.message || 'Erro ao gerar a planilha (.xlsx).', 'error');
+  } finally {
+    if (triggerBtn instanceof HTMLButtonElement) {
+      triggerBtn.disabled = false;
+    }
+  }
 }
 
 function getLockedSector() {
@@ -7843,7 +7753,7 @@ async function handleClick(event) {
   }
 
   if (action === 'download-metrics-csv') {
-    exportMetricsCsv(target.dataset.scope || '');
+    await exportMetricsCsv(target.dataset.scope || '', target);
     return;
   }
 
