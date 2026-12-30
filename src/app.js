@@ -22,6 +22,7 @@ import {
   MEMBER_ENTRY_TYPE_OPTIONS,
   GOVERNANCE_DOC_TYPES,
   MINISTRY_OPTIONS,
+  RECURRING_SERVICE_PRESETS,
   SCHEDULE_STATUS_OPTIONS,
   MEMBER_DOCUMENT_TYPES,
   normalizeRoleId,
@@ -5660,6 +5661,19 @@ function renderModal() {
             <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
           </div>
           <form id="form-event" class="stack-md">
+            ${
+              !isEdit
+                ? `<div class="field">
+                    <span class="label">Atalhos rápidos de culto fixo</span>
+                    <div class="row-wrap" style="gap:6px;">
+                      ${RECURRING_SERVICE_PRESETS.map(
+                        (p) =>
+                          `<button type="button" class="btn btn-outline btn-sm" data-action="apply-event-preset" data-preset="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>`
+                      ).join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
             <div class="field">
               <label class="label" for="ev-title">Título do evento *</label>
               <input class="input" id="ev-title" name="title" required value="${escapeHtml(m.title || '')}" placeholder="Ex.: 2ª Expedição ao Marajó" />
@@ -6557,6 +6571,16 @@ function renderModal() {
           </div>
           <form id="form-ministry-schedule" class="stack-md" novalidate>
             <input type="hidden" name="scheduleId" value="${escapeHtml(m.editingId || '')}" />
+            <div class="field">
+              <span class="label">Atalhos rápidos de culto</span>
+              <div class="row-wrap" style="gap:6px;">
+                ${RECURRING_SERVICE_PRESETS.map(
+                  (p) =>
+                    `<button type="button" class="btn btn-outline btn-sm" data-action="apply-schedule-preset" data-preset="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>`
+                ).join('')}
+              </div>
+              <span class="field-hint">Pré-preenche evento, horário e ministério (no Culto Kids); escolha apenas a data e o voluntário.</span>
+            </div>
             <div class="form-grid form-grid-2">
               <div class="field">
                 <label class="label" for="sched-date">Data do culto</label>
@@ -7560,6 +7584,24 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'apply-schedule-preset' && ui.modal?.type === 'ministry-schedule') {
+    const preset = RECURRING_SERVICE_PRESETS.find((p) => p.id === target.dataset.preset);
+    if (!preset) return;
+    const dateEl = document.getElementById('sched-date');
+    const volEl = document.getElementById('sched-volunteer');
+    const statusEl = document.getElementById('sched-status');
+    const minEl = document.getElementById('sched-ministry');
+    if (dateEl instanceof HTMLInputElement) ui.modal.data_culto = dateEl.value;
+    if (volEl instanceof HTMLInputElement) ui.modal.voluntario_nome = volEl.value;
+    if (statusEl instanceof HTMLSelectElement) ui.modal.status = statusEl.value;
+    if (minEl instanceof HTMLSelectElement) ui.modal.ministerio = minEl.value;
+    ui.modal.evento_nome = preset.title;
+    ui.modal.horario = preset.time;
+    if (preset.ministerio) ui.modal.ministerio = preset.ministerio;
+    renderModal();
+    return;
+  }
+
   if (action === 'confirm-ministry-schedule') {
     const form = document.getElementById('form-ministry-schedule');
     if (form instanceof HTMLFormElement) {
@@ -8154,6 +8196,21 @@ async function handleClick(event) {
       status: act.status || 'futura',
       imageUrl: act.imageUrl || '',
     };
+    renderModal();
+    return;
+  }
+
+  if (action === 'apply-event-preset' && ui.modal?.type === 'event-editor') {
+    const preset = RECURRING_SERVICE_PRESETS.find((p) => p.id === target.dataset.preset);
+    if (!preset) return;
+    syncEventEditorDraftFromDom();
+    ui.modal.title = preset.title;
+    ui.modal.isRecurring = true;
+    ui.modal.weekday = preset.weekday;
+    ui.modal.time = preset.time;
+    ui.modal.category = preset.category;
+    ui.modal.tag = preset.tag;
+    ui.modal.location = ui.modal.location || 'Templo IBVE';
     renderModal();
     return;
   }

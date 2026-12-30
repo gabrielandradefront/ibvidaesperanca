@@ -1039,7 +1039,10 @@ function mapEscalaFromRemote(row) {
     data_culto: row.data_culto ? String(row.data_culto).slice(0, 10) : '',
     horario: String(row.horario || '').trim(),
     evento_nome: String(row.evento_nome || '').trim(),
-    ministerio: String(row.ministerio || 'Louvor').trim(),
+    ministerio:
+      String(row.ministerio || '').trim() === 'Infantil'
+        ? 'Ministério Kids'
+        : String(row.ministerio || 'Louvor').trim(),
     voluntario_nome: String(row.voluntario_nome || '').trim(),
     voluntario_id: sanitizeUuidOrNull(row.voluntario_id),
     status: ['confirmado', 'pendente', 'trocado'].includes(statusRaw) ? statusRaw : 'pendente',

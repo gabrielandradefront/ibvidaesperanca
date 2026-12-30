@@ -41,6 +41,7 @@ export const COST_CENTER_OPTIONS = [
   'Obras e Estrutura',
   'Cantina',
   'Jovens / Ministérios',
+  'Ministério Kids',
 ];
 
 export const DEFAULT_COST_CENTER = COST_CENTER_OPTIONS[0];
@@ -88,8 +89,31 @@ export const MINISTRY_OPTIONS = [
   'Louvor',
   'Mídia/Projeção',
   'Recepção',
-  'Infantil',
+  'Ministério Kids',
   'Intercessão',
+];
+
+export const RECURRING_SERVICE_PRESETS = [
+  {
+    id: 'culto_kids',
+    label: 'Culto Kids (Dom, 18:30)',
+    title: 'Culto Kids',
+    weekday: 'Domingo',
+    time: '18:30',
+    category: 'Culto',
+    tag: '',
+    ministerio: 'Ministério Kids',
+  },
+  {
+    id: 'culto_inspire',
+    label: 'Culto Inspire (Sex, 20:00)',
+    title: 'Culto Inspire',
+    weekday: 'Sexta-feira',
+    time: '20:00',
+    category: 'Jovens',
+    tag: 'Inspire',
+    ministerio: '',
+  },
 ];
 
 export const SCHEDULE_STATUS_OPTIONS = [
@@ -1397,9 +1421,12 @@ export function normalizeState(raw) {
             data_culto: String(item.data_culto || '').slice(0, 10),
             horario: String(item.horario || '').trim(),
             evento_nome: String(item.evento_nome || '').trim(),
-            ministerio: MINISTRY_OPTIONS.includes(item.ministerio)
-              ? item.ministerio
-              : MINISTRY_OPTIONS[0],
+            ministerio:
+              String(item.ministerio || '').trim() === 'Infantil'
+                ? 'Ministério Kids'
+                : MINISTRY_OPTIONS.includes(item.ministerio)
+                  ? item.ministerio
+                  : MINISTRY_OPTIONS[0],
             voluntario_nome: String(item.voluntario_nome || '').trim(),
             voluntario_id: sanitizeUuidOrNull(item.voluntario_id),
             status: ['confirmado', 'pendente', 'trocado'].includes(
