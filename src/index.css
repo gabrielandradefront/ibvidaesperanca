@@ -5024,6 +5024,178 @@ body[data-density="editorial"] .video-banner.is-playing .video-progress-fill {
   }
 }
 
+/* Etapa 3: Governança Pastoral, Documentos de Membro e Escalas */
+.doc-type-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #C7CCFF;
+  background: var(--brand-support-soft, #EEF0FF);
+  color: var(--accent-blue, #1700B8);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.schedule-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.schedule-status-badge.is-confirmado {
+  background: #EBFBEE;
+  color: #0B7A13;
+  border-color: #9AE6B4;
+}
+
+.schedule-status-badge.is-pendente {
+  background: #EEF0FF;
+  color: #1700B8;
+  border-color: #C7CCFF;
+}
+
+.schedule-status-badge.is-trocado {
+  background: #FEF2F2;
+  color: #B81400;
+  border-color: #FECACA;
+}
+
+.schedule-conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #FEF2F2;
+  color: #B81400;
+  border: 1px solid #FECACA;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.schedule-row.has-conflict {
+  border-left: 3px solid #B81400;
+  padding-left: 10px;
+}
+
+.member-doc-sheet {
+  background: #FFFFFF;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-control);
+  padding: 28px 24px;
+  color: #111827;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.member-doc-header {
+  text-align: center;
+  padding-bottom: 14px;
+  border-bottom: 2px solid #1700B8;
+}
+
+.member-doc-church {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: #1700B8;
+  letter-spacing: 0.01em;
+}
+
+.member-doc-address {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #4B5563;
+}
+
+.member-doc-title {
+  margin: 0;
+  text-align: center;
+  font-size: 18px;
+  font-weight: 700;
+  color: #111827;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.member-doc-body {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.75;
+  color: #1F2937;
+  text-align: justify;
+}
+
+.member-doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: #374151;
+}
+
+.member-doc-signatures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  margin-top: 28px;
+  text-align: center;
+}
+
+.member-doc-sig-line {
+  border-top: 1px solid #374151;
+  padding-top: 6px;
+  font-size: 12px;
+  color: #374151;
+}
+
+@media print {
+  body.printing-member-document > *:not(#modal-root) {
+    display: none !important;
+  }
+
+  body.printing-member-document #modal-root {
+    position: static !important;
+  }
+
+  body.printing-member-document .modal-backdrop {
+    position: static !important;
+    background: #FFFFFF !important;
+    padding: 0 !important;
+  }
+
+  body.printing-member-document .modal-panel {
+    box-shadow: none !important;
+    border: none !important;
+    max-width: none !important;
+    width: 100% !important;
+    padding: 0 !important;
+  }
+
+  body.printing-member-document .no-print {
+    display: none !important;
+  }
+
+  body.printing-member-document .member-doc-sheet {
+    border: 2px solid #1700B8 !important;
+    border-radius: 6px;
+    padding: 36px 32px;
+    min-height: 520px;
+  }
+}
+
 
 
 

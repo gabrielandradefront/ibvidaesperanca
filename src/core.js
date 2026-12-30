@@ -77,6 +77,33 @@ export const MEMBER_ENTRY_TYPE_OPTIONS = [
   'Outro',
 ];
 
+export const GOVERNANCE_DOC_TYPES = [
+  'Reunião de Liderança',
+  'Decisão Pastoral',
+  'Documento Institucional',
+  'Outro',
+];
+
+export const MINISTRY_OPTIONS = [
+  'Louvor',
+  'Mídia/Projeção',
+  'Recepção',
+  'Infantil',
+  'Intercessão',
+];
+
+export const SCHEDULE_STATUS_OPTIONS = [
+  { id: 'confirmado', label: 'Confirmado' },
+  { id: 'pendente', label: 'Pendente' },
+  { id: 'trocado', label: 'Trocado' },
+];
+
+export const MEMBER_DOCUMENT_TYPES = [
+  { id: 'declaracao_membresia', label: 'Declaração de Membresia' },
+  { id: 'carta_transferencia', label: 'Carta de Transferência' },
+  { id: 'certificado_batismo', label: 'Certificado de Batismo' },
+];
+
 export const ALERT_RULES = {
   MULTIPLICATION_THRESHOLD: 14, // membros fixos >= 14
   ATTENDANCE_DROP_RATIO: 0.30,  // queda >= 30% em relação ao encontro anterior
@@ -757,6 +784,8 @@ function createSeedState() {
     cellGuides: [],
     cellCheckins: [],
     carouselMedia: [],
+    governanceDocs: [],
+    ministrySchedules: [],
     pendingSurvey: PENDING_SURVEY_ITEMS.map((item) => ({ ...item })),
   };
 }
@@ -984,6 +1013,36 @@ export function computeMonthlyClosingSnapshot(allTransactions, monthRef) {
     quantidade_lancamentos: monthTxs.length,
     resumo_centros_custo: costCenters,
   };
+}
+
+/**
+ * Detecta conflitos de escala: mesmo voluntário escalado em 2+ ministérios diferentes
+ * na mesma data_culto e horario.
+ * @param {any[]} schedules
+ * @returns {Set<string>} IDs/chaves de escalas com conflito
+ */
+export function detectScheduleConflicts(schedules) {
+  const bySlot = new Map();
+  for (const item of schedules || []) {
+    const nameKey = String(item?.voluntario_nome || '').trim().toLowerCase();
+    const dateKey = String(item?.data_culto || '').trim().slice(0, 10);
+    const timeKey = String(item?.horario || '').trim().toLowerCase();
+    const ministryKey = String(item?.ministerio || '').trim().toLowerCase();
+    if (!nameKey || !dateKey || !timeKey) continue;
+    const slotKey = `${nameKey}|${dateKey}|${timeKey}`;
+    if (!bySlot.has(slotKey)) bySlot.set(slotKey, []);
+    bySlot.get(slotKey).push({ id: String(item.id || ''), ministryKey });
+  }
+  const conflictIds = new Set();
+  for (const entries of bySlot.values()) {
+    const distinctMinistries = new Set(entries.map((e) => e.ministryKey));
+    if (distinctMinistries.size > 1) {
+      for (const e of entries) {
+        if (e.id) conflictIds.add(e.id);
+      }
+    }
+  }
+  return conflictIds;
 }
 
 export function normalizeRoleId(roleId) {
@@ -1315,6 +1374,42 @@ export function normalizeState(raw) {
             createdAt: String(item.createdAt || item.created_at || ''),
           }))
           .sort((a, b) => a.order - b.order)
+      : [],
+    governanceDocs: Array.isArray(raw.governanceDocs)
+      ? raw.governanceDocs
+          .filter((item) => item && item.titulo)
+          .map((item) => ({
+            id: item.id ? String(item.id) : '',
+            titulo: String(item.titulo || '').trim(),
+            data_reuniao: String(item.data_reuniao || '').slice(0, 10),
+            tipo: GOVERNANCE_DOC_TYPES.includes(item.tipo) ? item.tipo : GOVERNANCE_DOC_TYPES[0],
+            pauta_resumo: item.pauta_resumo ? String(item.pauta_resumo).trim() : null,
+            documento_url: item.documento_url ? String(item.documento_url).trim() : null,
+            quorum: null,
+            created_at: item.created_at || null,
+          }))
+      : [],
+    ministrySchedules: Array.isArray(raw.ministrySchedules)
+      ? raw.ministrySchedules
+          .filter((item) => item && item.voluntario_nome)
+          .map((item) => ({
+            id: item.id ? String(item.id) : '',
+            data_culto: String(item.data_culto || '').slice(0, 10),
+            horario: String(item.horario || '').trim(),
+            evento_nome: String(item.evento_nome || '').trim(),
+            ministerio: MINISTRY_OPTIONS.includes(item.ministerio)
+              ? item.ministerio
+              : MINISTRY_OPTIONS[0],
+            voluntario_nome: String(item.voluntario_nome || '').trim(),
+            voluntario_id: sanitizeUuidOrNull(item.voluntario_id),
+            status: ['confirmado', 'pendente', 'trocado'].includes(
+              String(item.status || '').toLowerCase()
+            )
+              ? String(item.status).toLowerCase()
+              : 'pendente',
+            criado_por: sanitizeUuidOrNull(item.criado_por),
+            created_at: item.created_at || null,
+          }))
       : [],
     pendingSurvey:
       Array.isArray(raw.pendingSurvey) && raw.pendingSurvey.length > 0

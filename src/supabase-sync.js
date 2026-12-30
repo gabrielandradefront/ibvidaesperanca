@@ -1017,6 +1017,37 @@ function mapFechamentoFromRemote(row) {
   };
 }
 
+function mapGovernanceDocFromRemote(row) {
+  if (!row) return null;
+  return {
+    id: row.id ? String(row.id) : '',
+    titulo: String(row.titulo || '').trim(),
+    data_reuniao: row.data_reuniao ? String(row.data_reuniao).slice(0, 10) : '',
+    tipo: String(row.tipo || 'Reunião de Liderança').trim(),
+    pauta_resumo: row.pauta_resumo ? String(row.pauta_resumo).trim() : null,
+    documento_url: row.documento_url ? String(row.documento_url).trim() : null,
+    quorum: null,
+    created_at: row.created_at || null,
+  };
+}
+
+function mapEscalaFromRemote(row) {
+  if (!row) return null;
+  const statusRaw = String(row.status || 'pendente').trim().toLowerCase();
+  return {
+    id: row.id ? String(row.id) : '',
+    data_culto: row.data_culto ? String(row.data_culto).slice(0, 10) : '',
+    horario: String(row.horario || '').trim(),
+    evento_nome: String(row.evento_nome || '').trim(),
+    ministerio: String(row.ministerio || 'Louvor').trim(),
+    voluntario_nome: String(row.voluntario_nome || '').trim(),
+    voluntario_id: sanitizeUuidOrNull(row.voluntario_id),
+    status: ['confirmado', 'pendente', 'trocado'].includes(statusRaw) ? statusRaw : 'pendente',
+    criado_por: sanitizeUuidOrNull(row.criado_por),
+    created_at: row.created_at || null,
+  };
+}
+
 function mapSimulacaoFromRemote(row) {
   return {
     id: row.id,
@@ -1247,7 +1278,22 @@ export async function loadRemoteSnapshot(scope = {}) {
     if (solicitacoes) patch.membershipRequests = solicitacoes;
   }
 
-  // perfis_acesso (pastor e desenvolvedor — necessário para gestão de supervisores sob RLS)
+  // escalas_ministerios (membros autenticados em diante)
+  if (level >= getRoleLevel('membro')) {
+    try {
+      const { data: escData, error: escErr } = await client
+        .from('escalas_ministerios')
+        .select('*')
+        .order('data_culto', { ascending: true });
+      if (!escErr && Array.isArray(escData)) {
+        patch.ministrySchedules = escData.map(mapEscalaFromRemote).filter(Boolean);
+      }
+    } catch {
+      // Tabela opcional ainda não criada no Supabase
+    }
+  }
+
+  // perfis_acesso e atas_assembleia (pastor e desenvolvedor)
   if (level >= getRoleLevel('pastor')) {
     const perfis = await safeQuery(
       'perfis_acesso',
@@ -1255,6 +1301,18 @@ export async function loadRemoteSnapshot(scope = {}) {
       mapPerfilRow
     );
     if (perfis) patch.emailPermissions = perfis.filter(Boolean);
+
+    try {
+      const { data: atasData, error: atasErr } = await client
+        .from('atas_assembleia')
+        .select('*')
+        .order('data_reuniao', { ascending: false });
+      if (!atasErr && Array.isArray(atasData)) {
+        patch.governanceDocs = atasData.map(mapGovernanceDocFromRemote).filter(Boolean);
+      }
+    } catch {
+      // Tabela opcional ainda não criada no Supabase
+    }
   }
 
   const allFailedNetwork = errors.length > 0 && Object.keys(patch).length === 0 && errors.every(isNetworkError);
@@ -2424,4 +2482,133 @@ export async function deleteCarrosselMidia(id, storagePath, activeBaseRole) {
     (c) => c.from('carrossel_midias').delete().eq(matchColumn, matchValue),
     { table: 'carrossel_midias', action: 'delete', matchColumn, matchValue, key: matchValue }
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Etapa 3: Documentos e Decisões (atas_assembleia) & Escalas de Ministérios  */
+/* -------------------------------------------------------------------------- */
+
+export async function upsertGovernanceDoc(doc) {
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase. Tente novamente.' };
+  }
+  const cleanId = sanitizeUuidOrNull(doc?.id);
+  const payload = {
+    titulo: String(doc?.titulo || '').trim(),
+    data_reuniao: String(doc?.data_reuniao || '').trim().slice(0, 10) || new Date().toISOString().slice(0, 10),
+    tipo: String(doc?.tipo || 'Reunião de Liderança').trim(),
+    pauta_resumo: String(doc?.pauta_resumo || '').trim() || null,
+    documento_url: String(doc?.documento_url || '').trim() || null,
+    quorum: null,
+  };
+  try {
+    const res = cleanId
+      ? await client.from('atas_assembleia').update(payload).eq('id', cleanId).select()
+      : await client.from('atas_assembleia').insert(payload).select();
+    if (res.error) {
+      const offline = isNetworkError(res.error.message);
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: res.error.message };
+      return { ok: false, offline, error: res.error.message };
+    }
+    if (!Array.isArray(res.data) || res.data.length === 0) {
+      const msg = 'Nenhum registro foi salvo em atas_assembleia (verifique ID ou permissão RLS).';
+      lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: msg };
+      return { ok: false, offline: false, error: msg };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: '',
+      lastSyncAt: new Date().toISOString(),
+    };
+    return { ok: true, row: mapGovernanceDocFromRemote(res.data[0]) };
+  } catch (err) {
+    const msg = err?.message || 'Erro ao salvar documento/decisão.';
+    const offline = isNetworkError(msg);
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, error: msg };
+  }
+}
+
+export async function deleteGovernanceDoc(id) {
+  const cleanId = sanitizeUuidOrNull(id);
+  if (!cleanId) return { ok: true, localOnly: true };
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase.' };
+  }
+  try {
+    const { error } = await client.from('atas_assembleia').delete().eq('id', cleanId);
+    if (error) {
+      return { ok: false, offline: isNetworkError(error.message), error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Erro ao excluir registro.' };
+  }
+}
+
+export async function upsertEscalaMinisterio(escala) {
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase. Tente novamente.' };
+  }
+  const cleanId = sanitizeUuidOrNull(escala?.id);
+  const statusRaw = String(escala?.status || 'pendente').trim().toLowerCase();
+  const payload = {
+    data_culto: String(escala?.data_culto || '').trim().slice(0, 10) || new Date().toISOString().slice(0, 10),
+    horario: String(escala?.horario || '').trim(),
+    evento_nome: String(escala?.evento_nome || '').trim(),
+    ministerio: String(escala?.ministerio || 'Louvor').trim(),
+    voluntario_nome: String(escala?.voluntario_nome || '').trim(),
+    voluntario_id: sanitizeUuidOrNull(escala?.voluntario_id),
+    status: ['confirmado', 'pendente', 'trocado'].includes(statusRaw) ? statusRaw : 'pendente',
+    criado_por: sanitizeUuidOrNull(escala?.criado_por),
+  };
+  try {
+    const res = cleanId
+      ? await client.from('escalas_ministerios').update(payload).eq('id', cleanId).select()
+      : await client.from('escalas_ministerios').insert(payload).select();
+    if (res.error) {
+      const offline = isNetworkError(res.error.message);
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: res.error.message };
+      return { ok: false, offline, error: res.error.message };
+    }
+    if (!Array.isArray(res.data) || res.data.length === 0) {
+      const msg = 'Nenhuma escala foi salva em escalas_ministerios (verifique ID ou permissão RLS).';
+      lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: msg };
+      return { ok: false, offline: false, error: msg };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: '',
+      lastSyncAt: new Date().toISOString(),
+    };
+    return { ok: true, row: mapEscalaFromRemote(res.data[0]) };
+  } catch (err) {
+    const msg = err?.message || 'Erro ao salvar escala.';
+    const offline = isNetworkError(msg);
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, error: msg };
+  }
+}
+
+export async function deleteEscalaMinisterio(id) {
+  const cleanId = sanitizeUuidOrNull(id);
+  if (!cleanId) return { ok: true, localOnly: true };
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase.' };
+  }
+  try {
+    const { error } = await client.from('escalas_ministerios').delete().eq('id', cleanId);
+    if (error) {
+      return { ok: false, offline: isNetworkError(error.message), error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Erro ao excluir escala.' };
+  }
 }

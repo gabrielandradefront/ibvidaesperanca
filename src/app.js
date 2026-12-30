@@ -20,6 +20,10 @@ import {
   EVENT_BADGE_OPTIONS,
   MEMBER_STAGE_OPTIONS,
   MEMBER_ENTRY_TYPE_OPTIONS,
+  GOVERNANCE_DOC_TYPES,
+  MINISTRY_OPTIONS,
+  SCHEDULE_STATUS_OPTIONS,
+  MEMBER_DOCUMENT_TYPES,
   normalizeRoleId,
   getRoleLevel,
   getAllowedRolesForBase,
@@ -38,6 +42,7 @@ import {
   computeFinanceTotals,
   computeCostCenterBalances,
   computeMonthlyClosingSnapshot,
+  detectScheduleConflicts,
   serializeBackupJson,
   parseBackupJson,
   formatBRL,
@@ -87,6 +92,10 @@ import {
   fetchCarrosselMidiasPublic,
   upsertCarrosselMidia,
   deleteCarrosselMidia,
+  upsertGovernanceDoc,
+  deleteGovernanceDoc,
+  upsertEscalaMinisterio,
+  deleteEscalaMinisterio,
   getOfflineQueueCount,
   flushOfflineQueue,
 } from './supabase-sync.js';
@@ -135,6 +144,7 @@ const ui = {
   financeCostCenterFilter: 'todos',
   financePeriod: 'todos', // 'todos' | 'YYYY-MM'
   financeSubTab: 'caixa', // 'caixa' | 'simulador'
+  scheduleMinistryFilter: 'todos',
   lastFinanceConfirmation: '',
   selectedScenarioId: appState.financeScenarios?.[0]?.id || '',
   prayerFilter: 'todos', // 'todos' | 'orando' | 'respondido'
@@ -914,6 +924,8 @@ async function syncFromSupabase(silent = false) {
         : {}),
       ...(res.patch.emailPermissions ? { emailPermissions: res.patch.emailPermissions } : {}),
       ...(res.patch.carouselMedia ? { carouselMedia: res.patch.carouselMedia } : {}),
+      ...(res.patch.governanceDocs ? { governanceDocs: res.patch.governanceDocs } : {}),
+      ...(res.patch.ministrySchedules ? { ministrySchedules: res.patch.ministrySchedules } : {}),
       church: nextChurch,
       inspireSchool: nextInspire,
     });
@@ -1469,6 +1481,203 @@ function renderActivitiesView(canManage = false) {
         }
       </div>
     </details>
+
+    ${ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('membro') ? renderMinistrySchedulesSection() : ''}
+  `;
+}
+
+function renderMinistrySchedulesSection() {
+  const canManageSchedules =
+    Boolean(ui.authUser) && getRoleLevel(ui.role) >= getRoleLevel('lider');
+  const allSchedules = [...(appState.ministrySchedules || [])].sort((a, b) => {
+    const dc = String(a.data_culto || '').localeCompare(String(b.data_culto || ''));
+    if (dc !== 0) return dc;
+    return String(a.horario || '').localeCompare(String(b.horario || ''));
+  });
+  const activeFilter =
+    ui.scheduleMinistryFilter !== 'todos' && MINISTRY_OPTIONS.includes(ui.scheduleMinistryFilter)
+      ? ui.scheduleMinistryFilter
+      : 'todos';
+  const conflictIds = detectScheduleConflicts(allSchedules);
+  const filtered =
+    activeFilter === 'todos'
+      ? allSchedules
+      : allSchedules.filter((s) => s.ministerio === activeFilter);
+  const statusLabel = (st) =>
+    SCHEDULE_STATUS_OPTIONS.find((o) => o.id === st)?.label || st || 'Pendente';
+
+  return `
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('users', 16)} Escalas de Ministérios</span>
+          <span class="summary-sub">${allSchedules.length} escala(s)${conflictIds.size > 0 ? ` · ${conflictIds.size} alerta(s) de conflito` : ''}</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:center;">
+          <select id="schedule-ministry-filter" class="select" style="width:auto; min-width:170px; min-height:36px; font-size:12px;" aria-label="Filtrar escalas por ministério">
+            <option value="todos" ${activeFilter === 'todos' ? 'selected' : ''}>Todos os ministérios</option>
+            ${MINISTRY_OPTIONS.map(
+              (m) =>
+                `<option value="${escapeHtml(m)}" ${activeFilter === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
+            ).join('')}
+          </select>
+          ${
+            canManageSchedules
+              ? `<button type="button" class="btn btn-primary btn-sm" data-action="open-new-schedule">
+                  ${icon('calendar', 14)}
+                  <span>Nova escala</span>
+                </button>`
+              : ''
+          }
+        </div>
+
+        ${
+          conflictIds.size > 0
+            ? `<div class="alert-strip alert-strip-drop" role="status">
+                <span class="alert-icon">${icon('alertTriangle', 15)}</span>
+                <span>Atenção: há voluntário(s) escalado(s) em dois ministérios diferentes na mesma data e horário.</span>
+              </div>`
+            : ''
+        }
+
+        ${
+          filtered.length > 0
+            ? `<div class="item-list">
+                ${filtered
+                  .map((item) => {
+                    const hasConflict = conflictIds.has(String(item.id || ''));
+                    const isConfirming =
+                      ui.confirmDelete?.type === 'schedule' && ui.confirmDelete?.id === item.id;
+                    return `
+                      <div class="item-row schedule-row ${hasConflict ? 'has-conflict' : ''}">
+                        <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:flex-start;">
+                          <div class="stack-sm" style="gap:3px; min-width:0; flex:1;">
+                            <div class="row-wrap" style="gap:6px; align-items:center;">
+                              <strong style="font-size:14px; font-weight:600;">${escapeHtml(item.voluntario_nome)}</strong>
+                              <span class="doc-type-chip">${escapeHtml(item.ministerio)}</span>
+                              <span class="schedule-status-badge is-${escapeHtml(item.status)}">${escapeHtml(statusLabel(item.status))}</span>
+                              ${
+                                hasConflict
+                                  ? `<span class="schedule-conflict-badge">${icon('alertTriangle', 11)} Conflito de escala</span>`
+                                  : ''
+                              }
+                            </div>
+                            <div class="meta-inline">
+                              <span class="mono" style="font-size:12px;">${escapeHtml(formatDateBR(item.data_culto))}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>${escapeHtml(item.horario || '—')}</span>
+                              ${item.evento_nome ? `<span aria-hidden="true">·</span><span>${escapeHtml(item.evento_nome)}</span>` : ''}
+                            </div>
+                          </div>
+                          ${
+                            canManageSchedules
+                              ? `<div class="row-wrap" style="gap:6px;">
+                                  ${
+                                    isConfirming
+                                      ? `<button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                                         <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>`
+                                      : `<button type="button" class="btn btn-outline btn-sm" data-action="open-edit-schedule" data-id="${escapeHtml(item.id)}">
+                                           ${icon('edit', 13)}
+                                           <span>Editar</span>
+                                         </button>
+                                         <button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="schedule" data-id="${escapeHtml(item.id)}" aria-label="Excluir escala">
+                                           ${icon('trash', 14)}
+                                         </button>`
+                                  }
+                                </div>`
+                              : ''
+                          }
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>`
+            : `<div class="empty-state">${icon('calendar', 24)}<span>Nenhuma escala registrada para este filtro.</span></div>`
+        }
+      </div>
+    </details>
+  `;
+}
+
+function renderGovernanceDocsSection() {
+  if (!canManageLeadership()) return '';
+  const docs = [...(appState.governanceDocs || [])].sort((a, b) =>
+    String(b.data_reuniao || '').localeCompare(String(a.data_reuniao || ''))
+  );
+  return `
+    <details class="collapsible" open>
+      <summary>
+        <div class="summary-left">
+          <span class="summary-title">${icon('fileText', 16)} Documentos e Decisões</span>
+          <span class="summary-sub">${docs.length} registro(s) de liderança e governança</span>
+        </div>
+        <span class="summary-chevron">${icon('chevronDown', 18)}</span>
+      </summary>
+      <div class="collapsible-body stack-md" style="padding-top:14px;">
+        <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:center;">
+          <span class="field-hint" style="margin:0;">Registre decisões pastorais, reuniões de liderança e links de documentos oficiais.</span>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-new-governance-doc">
+            ${icon('fileText', 14)}
+            <span>Novo registro</span>
+          </button>
+        </div>
+        ${
+          docs.length > 0
+            ? `<div class="item-list">
+                ${docs
+                  .map((doc) => {
+                    const hasSafeLink = isSafeExternalUrl(doc.documento_url);
+                    const isConfirming =
+                      ui.confirmDelete?.type === 'gov-doc' && ui.confirmDelete?.id === doc.id;
+                    return `
+                      <div class="item-row">
+                        <div class="row-between" style="flex-wrap:wrap; gap:8px; align-items:flex-start;">
+                          <div class="stack-sm" style="gap:3px; min-width:0; flex:1;">
+                            <div class="row-wrap" style="gap:6px; align-items:center;">
+                              <strong style="font-size:14px; font-weight:600;">${escapeHtml(doc.titulo)}</strong>
+                              <span class="doc-type-chip">${escapeHtml(doc.tipo || 'Reunião de Liderança')}</span>
+                            </div>
+                            <div class="meta-inline">
+                              <span class="mono" style="font-size:12px;">${escapeHtml(formatDateBR(doc.data_reuniao))}</span>
+                            </div>
+                            ${doc.pauta_resumo ? `<p style="margin:2px 0 0; font-size:13px; color:var(--text-secondary); white-space:pre-line;">${escapeHtml(doc.pauta_resumo)}</p>` : ''}
+                          </div>
+                          <div class="row-wrap" style="gap:6px;">
+                            ${
+                              hasSafeLink
+                                ? `<a href="${escapeHtml(doc.documento_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">
+                                    ${icon('fileText', 13)}
+                                    <span>Abrir documento</span>
+                                  </a>`
+                                : ''
+                            }
+                            ${
+                              isConfirming
+                                ? `<button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Confirmar</button>
+                                   <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Cancelar</button>`
+                                : `<button type="button" class="btn btn-outline btn-sm" data-action="open-edit-governance-doc" data-id="${escapeHtml(doc.id)}">
+                                     ${icon('edit', 13)}
+                                     <span>Editar</span>
+                                   </button>
+                                   <button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="gov-doc" data-id="${escapeHtml(doc.id)}" aria-label="Excluir registro">
+                                     ${icon('trash', 14)}
+                                   </button>`
+                            }
+                          </div>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>`
+            : `<div class="empty-state">${icon('fileText', 24)}<span>Nenhum documento ou decisão registrada ainda.</span></div>`
+        }
+      </div>
+    </details>
   `;
 }
 
@@ -1992,7 +2201,7 @@ function renderMembershipQueue(canDecide = true) {
                 </div>
 
                 ${
-                  isLeadership && (req.profileId || (canDecide && !req.isFromProfile))
+                  isLeadership && (req.profileId || req.isActive !== false || (canDecide && !req.isFromProfile))
                     ? `
                   <div class="row-wrap" style="padding-top:4px; gap:8px;">
                     ${
@@ -2006,6 +2215,21 @@ function renderMembershipQueue(canDecide = true) {
                           >
                             ${icon('edit', 14)}
                             <span>Editar</span>
+                          </button>`
+                        : ''
+                    }
+                    ${
+                      req.isActive !== false
+                        ? `<button
+                            type="button"
+                            class="btn btn-outline btn-sm"
+                            data-action="open-member-document"
+                            data-name="${escapeHtml(req.fullName || '')}"
+                            data-stage="${escapeHtml(req.estagioMembro || 'Membro')}"
+                            data-baptism="${escapeHtml(req.dataBatismo || '')}"
+                          >
+                            ${icon('fileText', 14)}
+                            <span>Gerar documento</span>
                           </button>`
                         : ''
                     }
@@ -4448,6 +4672,7 @@ function renderAdminConfig() {
         </ul>
       </div>
     </details>
+    ${renderGovernanceDocsSection()}
   `;
 }
 
@@ -4831,6 +5056,7 @@ function renderPastor() {
         }
       </div>
     </details>
+    ${renderGovernanceDocsSection()}
   `;
 }
 
@@ -6154,6 +6380,236 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'governance-doc') {
+    if (!canManageLeadership()) {
+      closeModal();
+      return;
+    }
+    const m = ui.modal;
+    const isEditing = Boolean(m.editingId);
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-gov-doc">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-gov-doc">${isEditing ? 'Editar registro' : 'Novo documento ou decisão'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-governance-doc" class="stack-md" novalidate>
+            <input type="hidden" name="docId" value="${escapeHtml(m.editingId || '')}" />
+            <div class="field">
+              <label class="label" for="gov-titulo">Título</label>
+              <input class="input" id="gov-titulo" name="titulo" required value="${escapeHtml(m.titulo || '')}" placeholder="Ex.: Alinhamento de Liderança, Aprovação de Projeto, Estatuto IBVE" />
+            </div>
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="gov-data">Data</label>
+                <input class="input" id="gov-data" name="data_reuniao" type="date" required value="${escapeHtml(m.data_reuniao || todayIso())}" />
+              </div>
+              <div class="field">
+                <label class="label" for="gov-tipo">Tipo</label>
+                <select class="select" id="gov-tipo" name="tipo" required>
+                  ${GOVERNANCE_DOC_TYPES.map(
+                    (t) =>
+                      `<option value="${escapeHtml(t)}" ${(m.tipo || GOVERNANCE_DOC_TYPES[0]) === t ? 'selected' : ''}>${escapeHtml(t)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label class="label" for="gov-resumo">Resumo / Decisões (opcional)</label>
+              <textarea class="textarea" id="gov-resumo" name="pauta_resumo" rows="3" placeholder="Decisões tomadas, responsáveis e próximos passos">${escapeHtml(m.pauta_resumo || '')}</textarea>
+            </div>
+            <div class="field">
+              <label class="label" for="gov-url">Link do documento (opcional)</label>
+              <input class="input" id="gov-url" name="documento_url" type="url" value="${escapeHtml(m.documento_url || '')}" placeholder="https://drive.google.com/..." />
+              <span class="field-hint">Informe apenas um link externo (ex.: Google Drive) sem enviar arquivos pesados.</span>
+            </div>
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="button" class="btn btn-primary" data-action="confirm-governance-doc">
+                ${icon('check', 15)}
+                <span>${isEditing ? 'Salvar alterações' : 'Registrar'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'member-document') {
+    if (!canManageLeadership()) {
+      closeModal();
+      return;
+    }
+    const m = ui.modal;
+    const docType = m.docType || 'declaracao_membresia';
+    const memberName = String(m.nome || 'Membro').trim();
+    const memberStage = String(m.estagioMembro || 'Membro').trim();
+    const baptismDate = String(m.dataBatismo || '').trim();
+    const destChurch = String(m.igrejaDestino || '').trim();
+    const baptismText = baptismDate
+      ? `, batizado(a) nas águas em ${formatDateBR(baptismDate)}`
+      : '';
+    const churchName = appState.church.name || 'Igreja Batista Vida e Esperança (IBVE)';
+    const churchAddress =
+      appState.church.address || 'Rua Batuíra, 121 — Bangu, Rio de Janeiro — RJ';
+    const todayText = formatDateBR(todayIso());
+    const docTitle =
+      MEMBER_DOCUMENT_TYPES.find((d) => d.id === docType)?.label || 'Declaração de Membresia';
+    let docBody = '';
+    if (docType === 'declaracao_membresia') {
+      docBody = `Declaramos para os devidos fins que ${memberName}${baptismText} encontra-se registrado(a) na ${churchName} com estágio de ${memberStage}, mantendo conduta cristã e comunhão regular com esta igreja local.`;
+    } else if (docType === 'carta_transferencia') {
+      const destText = destChurch ? `à ${destChurch}` : 'à igreja evangélica que receber esta carta';
+      docBody = `Recomendamos e transferimos em comunhão cristã o(a) irmão(ã) ${memberName}${baptismText}, atualmente registrado(a) como ${memberStage} nesta ${churchName}, ${destText}. Rogamos as bênçãos do Senhor sobre sua nova caminhada e ministério.`;
+    } else {
+      const certDateText = baptismDate
+        ? `foi batizado(a) nas águas em ${formatDateBR(baptismDate)}`
+        : 'professou publicamente sua fé e foi batizado(a) nas águas';
+      docBody = `Certificamos que ${memberName} ${certDateText}, em cumprimento à ordenança do Senhor Jesus Cristo (Mateus 28.19), na comunidade da ${churchName}.`;
+    }
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" style="max-width:680px;" role="dialog" aria-modal="true" aria-labelledby="modal-title-member-doc">
+          <div class="modal-head no-print">
+            <h2 class="modal-title" id="modal-title-member-doc">Gerar documento</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <div class="stack-md">
+            <div class="form-grid form-grid-2 no-print">
+              <div class="field">
+                <label class="label" for="member-doc-type">Tipo de documento</label>
+                <select class="select" id="member-doc-type">
+                  ${MEMBER_DOCUMENT_TYPES.map(
+                    (d) =>
+                      `<option value="${escapeHtml(d.id)}" ${docType === d.id ? 'selected' : ''}>${escapeHtml(d.label)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label class="label" for="member-doc-baptism">Data de batismo (opcional)</label>
+                <input class="input" id="member-doc-baptism" type="date" value="${escapeHtml(baptismDate)}" />
+              </div>
+              ${
+                docType === 'carta_transferencia'
+                  ? `<div class="field field-full">
+                      <label class="label" for="member-doc-dest">Igreja de destino (opcional)</label>
+                      <input class="input" id="member-doc-dest" type="text" value="${escapeHtml(destChurch)}" placeholder="Ex.: Igreja Batista Central" />
+                    </div>`
+                  : ''
+              }
+            </div>
+
+            <article class="member-doc-sheet" aria-label="Pré-visualização do documento">
+              <div class="member-doc-header">
+                <p class="member-doc-church">${escapeHtml(churchName)}</p>
+                <p class="member-doc-address">${escapeHtml(churchAddress)}</p>
+              </div>
+              <h3 class="member-doc-title">${escapeHtml(docTitle)}</h3>
+              <p class="member-doc-body">${escapeHtml(docBody)}</p>
+              <div class="member-doc-meta">
+                <span><strong>Membro:</strong> ${escapeHtml(memberName)}</span>
+                <span><strong>Estágio:</strong> ${escapeHtml(memberStage)}</span>
+                ${baptismDate ? `<span><strong>Batismo:</strong> ${escapeHtml(formatDateBR(baptismDate))}</span>` : ''}
+              </div>
+              <p style="margin:6px 0 0; font-size:13px; color:#374151; text-align:right;">Rio de Janeiro, ${escapeHtml(todayText)}.</p>
+              <div class="member-doc-signatures">
+                <div class="member-doc-sig-line">Pastor Presidente<br /><strong>${escapeHtml(PASTORAL_BODY.president.name)}</strong></div>
+                <div class="member-doc-sig-line">Secretaria / Liderança<br /><strong>${escapeHtml(churchName)}</strong></div>
+              </div>
+            </article>
+
+            <div class="row-wrap no-print" style="justify-content:flex-end; gap:8px;">
+              <button type="button" class="btn btn-outline btn-sm" data-action="close-modal">Fechar</button>
+              <button type="button" class="btn btn-primary btn-sm" data-action="print-member-document">
+                ${icon('fileText', 15)}
+                <span>Imprimir / Salvar PDF</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (ui.modal.type === 'ministry-schedule') {
+    if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+      closeModal();
+      return;
+    }
+    const m = ui.modal;
+    const isEditing = Boolean(m.editingId);
+    const volunteerSuggestions = (appState.emailPermissions || [])
+      .filter((p) => p && p.ativo !== false)
+      .map((p) => String(p.nome || '').trim())
+      .filter(Boolean);
+    const uniqueNames = [...new Set(volunteerSuggestions)].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-schedule">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-schedule">${isEditing ? 'Editar escala' : 'Nova escala de ministério'}</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-ministry-schedule" class="stack-md" novalidate>
+            <input type="hidden" name="scheduleId" value="${escapeHtml(m.editingId || '')}" />
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="sched-date">Data do culto</label>
+                <input class="input" id="sched-date" name="data_culto" type="date" required value="${escapeHtml(m.data_culto || todayIso())}" />
+              </div>
+              <div class="field">
+                <label class="label" for="sched-time">Horário</label>
+                <input class="input" id="sched-time" name="horario" type="text" required value="${escapeHtml(m.horario || '18h30')}" placeholder="Ex.: 18h30" />
+              </div>
+              <div class="field field-full">
+                <label class="label" for="sched-event">Evento / Culto</label>
+                <input class="input" id="sched-event" name="evento_nome" type="text" value="${escapeHtml(m.evento_nome || 'Culto de Celebração')}" placeholder="Ex.: Culto de Domingo" />
+              </div>
+              <div class="field">
+                <label class="label" for="sched-ministry">Ministério</label>
+                <select class="select" id="sched-ministry" name="ministerio" required>
+                  ${MINISTRY_OPTIONS.map(
+                    (min) =>
+                      `<option value="${escapeHtml(min)}" ${(m.ministerio || MINISTRY_OPTIONS[0]) === min ? 'selected' : ''}>${escapeHtml(min)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label class="label" for="sched-status">Status</label>
+                <select class="select" id="sched-status" name="status" required>
+                  ${SCHEDULE_STATUS_OPTIONS.map(
+                    (st) =>
+                      `<option value="${escapeHtml(st.id)}" ${(m.status || 'pendente') === st.id ? 'selected' : ''}>${escapeHtml(st.label)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="field field-full">
+                <label class="label" for="sched-volunteer">Voluntário</label>
+                <input class="input" id="sched-volunteer" name="voluntario_nome" list="schedule-volunteer-list" required value="${escapeHtml(m.voluntario_nome || '')}" placeholder="Digite o nome ou escolha um membro cadastrado" />
+                <datalist id="schedule-volunteer-list">
+                  ${uniqueNames.map((n) => `<option value="${escapeHtml(n)}"></option>`).join('')}
+                </datalist>
+              </div>
+            </div>
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="button" class="btn btn-primary" data-action="confirm-ministry-schedule">
+                ${icon('check', 15)}
+                <span>${isEditing ? 'Salvar alterações' : 'Salvar escala'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'carousel-media') {
     if (!isDeveloper()) {
       closeModal();
@@ -6984,6 +7440,134 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'open-new-governance-doc') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem registrar documentos e decisões.', 'error');
+      return;
+    }
+    ui.modal = {
+      type: 'governance-doc',
+      editingId: '',
+      titulo: '',
+      data_reuniao: todayIso(),
+      tipo: GOVERNANCE_DOC_TYPES[0],
+      pauta_resumo: '',
+      documento_url: '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-edit-governance-doc') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem editar registros.', 'error');
+      return;
+    }
+    const id = String(target.dataset.id || '').trim();
+    const doc = (appState.governanceDocs || []).find((d) => String(d.id) === id);
+    if (!doc) return;
+    ui.modal = {
+      type: 'governance-doc',
+      editingId: doc.id,
+      titulo: doc.titulo || '',
+      data_reuniao: doc.data_reuniao || todayIso(),
+      tipo: doc.tipo || GOVERNANCE_DOC_TYPES[0],
+      pauta_resumo: doc.pauta_resumo || '',
+      documento_url: doc.documento_url || '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'confirm-governance-doc') {
+    const form = document.getElementById('form-governance-doc');
+    if (form instanceof HTMLFormElement) {
+      await submitGovernanceDoc(form, target);
+    }
+    return;
+  }
+
+  if (action === 'open-member-document') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem emitir documentos de membresia.', 'error');
+      return;
+    }
+    ui.modal = {
+      type: 'member-document',
+      docType: 'declaracao_membresia',
+      nome: String(target.dataset.name || '').trim(),
+      estagioMembro: String(target.dataset.stage || 'Membro').trim(),
+      dataBatismo: String(target.dataset.baptism || '').trim(),
+      igrejaDestino: '',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'print-member-document' && ui.modal?.type === 'member-document') {
+    document.body.classList.add('printing-member-document');
+    const cleanup = () => {
+      document.body.classList.remove('printing-member-document');
+      window.removeEventListener('afterprint', cleanup);
+    };
+    window.addEventListener('afterprint', cleanup);
+    window.print();
+    setTimeout(cleanup, 1500);
+    return;
+  }
+
+  if (action === 'open-new-schedule') {
+    if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+      showToast('Apenas líderes e liderança podem cadastrar escalas.', 'error');
+      return;
+    }
+    ui.modal = {
+      type: 'ministry-schedule',
+      editingId: '',
+      data_culto: todayIso(),
+      horario: '18h30',
+      evento_nome: 'Culto de Celebração',
+      ministerio:
+        ui.scheduleMinistryFilter !== 'todos' && MINISTRY_OPTIONS.includes(ui.scheduleMinistryFilter)
+          ? ui.scheduleMinistryFilter
+          : MINISTRY_OPTIONS[0],
+      voluntario_nome: '',
+      status: 'pendente',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'open-edit-schedule') {
+    if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+      showToast('Apenas líderes e liderança podem editar escalas.', 'error');
+      return;
+    }
+    const id = String(target.dataset.id || '').trim();
+    const item = (appState.ministrySchedules || []).find((s) => String(s.id) === id);
+    if (!item) return;
+    ui.modal = {
+      type: 'ministry-schedule',
+      editingId: item.id,
+      data_culto: item.data_culto || todayIso(),
+      horario: item.horario || '18h30',
+      evento_nome: item.evento_nome || '',
+      ministerio: item.ministerio || MINISTRY_OPTIONS[0],
+      voluntario_nome: item.voluntario_nome || '',
+      status: item.status || 'pendente',
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'confirm-ministry-schedule') {
+    const form = document.getElementById('form-ministry-schedule');
+    if (form instanceof HTMLFormElement) {
+      await submitMinistrySchedule(form, target);
+    }
+    return;
+  }
+
   if (action === 'open-edit-member') {
     if (!canManageLeadership()) {
       showToast('Apenas Pastores e Desenvolvedores podem editar membros.', 'error');
@@ -7669,6 +8253,30 @@ async function handleClick(event) {
       });
       if (ui.authUser) notifyRemoteResult(await deleteEvento(pending.id, getActiveScope().baseRole));
       showToast('Evento removido.', 'success');
+    } else if (pending.type === 'gov-doc') {
+      if (!canManageLeadership()) return;
+      const res = await deleteGovernanceDoc(pending.id);
+      if (!res?.ok) {
+        showToast(res?.error || 'Não foi possível excluir o registro no Supabase.', 'error');
+        return;
+      }
+      persist({
+        ...appState,
+        governanceDocs: (appState.governanceDocs || []).filter((d) => String(d.id) !== String(pending.id)),
+      });
+      showToast('Registro removido.', 'success');
+    } else if (pending.type === 'schedule') {
+      if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) return;
+      const res = await deleteEscalaMinisterio(pending.id);
+      if (!res?.ok) {
+        showToast(res?.error || 'Não foi possível excluir a escala no Supabase.', 'error');
+        return;
+      }
+      persist({
+        ...appState,
+        ministrySchedules: (appState.ministrySchedules || []).filter((s) => String(s.id) !== String(pending.id)),
+      });
+      showToast('Escala removida.', 'success');
     } else if (pending.type === 'cell') {
       if (!canManageLeadership()) return;
       persist({
@@ -8234,6 +8842,26 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'schedule-ministry-filter') {
+    const val = String(el.value || 'todos');
+    ui.scheduleMinistryFilter = MINISTRY_OPTIONS.includes(val) ? val : 'todos';
+    renderApp();
+    return;
+  }
+
+  if (ui.modal?.type === 'member-document') {
+    if (el.id === 'member-doc-type') {
+      ui.modal.docType = el.value;
+      renderModal();
+      return;
+    }
+    if (el.id === 'member-doc-baptism') {
+      ui.modal.dataBatismo = el.value;
+      renderModal();
+      return;
+    }
+  }
+
   if (el.id === 'fin-type') {
     const catSelect = document.getElementById('fin-category');
     const costWrap = document.getElementById('fin-cost-type-wrap');
@@ -8645,6 +9273,20 @@ function handleInput(event) {
       ui.modal.comprovanteUrl = el.value;
     }
   }
+  if (ui.modal?.type === 'member-document' && el.id === 'member-doc-dest') {
+    ui.modal.igrejaDestino = el.value;
+    const sheetBody = document.querySelector('.member-doc-body');
+    if (sheetBody) {
+      const memberName = String(ui.modal.nome || 'Membro').trim();
+      const memberStage = String(ui.modal.estagioMembro || 'Membro').trim();
+      const baptismDate = String(ui.modal.dataBatismo || '').trim();
+      const baptismText = baptismDate ? `, batizado(a) nas águas em ${formatDateBR(baptismDate)}` : '';
+      const destChurch = String(el.value || '').trim();
+      const destText = destChurch ? `à ${destChurch}` : 'à igreja evangélica que receber esta carta';
+      const churchName = appState.church.name || 'Igreja Batista Vida e Esperança (IBVE)';
+      sheetBody.textContent = `Recomendamos e transferimos em comunhão cristã o(a) irmão(ã) ${memberName}${baptismText}, atualmente registrado(a) como ${memberStage} nesta ${churchName}, ${destText}. Rogamos as bênçãos do Senhor sobre sua nova caminhada e ministério.`;
+    }
+  }
 }
 
 async function submitApproveSignup(form, triggerBtn = null) {
@@ -8954,6 +9596,123 @@ async function submitCellCheckin(form, triggerBtn = null) {
   renderApp();
 }
 
+async function submitGovernanceDoc(form, triggerBtn = null) {
+  if (!canManageLeadership()) {
+    showToast('Apenas Pastores e Desenvolvedores podem salvar documentos e decisões.', 'error');
+    return;
+  }
+  const data = new FormData(form);
+  const docId = String(data.get('docId') || ui.modal?.editingId || '').trim();
+  const titulo = String(data.get('titulo') || '').trim();
+  const dataReuniao = String(data.get('data_reuniao') || todayIso()).trim();
+  const tipo = String(data.get('tipo') || GOVERNANCE_DOC_TYPES[0]).trim();
+  const pautaResumo = String(data.get('pauta_resumo') || '').trim();
+  const documentoUrl = String(data.get('documento_url') || '').trim();
+
+  if (!titulo) {
+    showToast('Informe o título do documento ou decisão.', 'error');
+    return;
+  }
+  if (documentoUrl && !isSafeExternalUrl(documentoUrl)) {
+    showToast('Informe um link válido iniciando com https:// ou http://', 'error');
+    return;
+  }
+
+  const btn =
+    triggerBtn ||
+    form.querySelector('[data-action="confirm-governance-doc"]') ||
+    form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+
+  const res = await upsertGovernanceDoc({
+    id: docId || undefined,
+    titulo,
+    data_reuniao: dataReuniao,
+    tipo,
+    pauta_resumo: pautaResumo || null,
+    documento_url: documentoUrl || null,
+    quorum: null,
+  });
+  if (!res?.ok || !res.row) {
+    if (btn) btn.disabled = false;
+    showToast(res?.error || 'Não foi possível salvar em atas_assembleia.', 'error');
+    return;
+  }
+  const existing = appState.governanceDocs || [];
+  const nextDocs = docId
+    ? existing.map((d) => (String(d.id) === docId ? res.row : d))
+    : [res.row, ...existing];
+  persist({ ...appState, governanceDocs: nextDocs });
+  closeModal();
+  showToast(docId ? 'Registro atualizado.' : 'Documento / decisão registrado.', 'success');
+  renderApp();
+}
+
+async function submitMinistrySchedule(form, triggerBtn = null) {
+  if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+    showToast('Apenas líderes e liderança podem salvar escalas.', 'error');
+    return;
+  }
+  const data = new FormData(form);
+  const scheduleId = String(data.get('scheduleId') || ui.modal?.editingId || '').trim();
+  const dataCulto = String(data.get('data_culto') || todayIso()).trim();
+  const horario = String(data.get('horario') || '').trim();
+  const eventoNome = String(data.get('evento_nome') || '').trim();
+  const ministerio = String(data.get('ministerio') || MINISTRY_OPTIONS[0]).trim();
+  const status = String(data.get('status') || 'pendente').trim().toLowerCase();
+  const voluntarioNome = String(data.get('voluntario_nome') || '').trim();
+
+  if (!dataCulto || !horario || !voluntarioNome) {
+    showToast('Preencha data, horário e nome do voluntário.', 'error');
+    return;
+  }
+
+  const matchedProfile = (appState.emailPermissions || []).find(
+    (p) => String(p?.nome || '').trim().toLowerCase() === voluntarioNome.toLowerCase()
+  );
+  const voluntarioId = sanitizeUuidOrNull(matchedProfile?.id);
+  const criadoPor = sanitizeUuidOrNull(ui.authUser?.id);
+
+  const btn =
+    triggerBtn ||
+    form.querySelector('[data-action="confirm-ministry-schedule"]') ||
+    form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+
+  const res = await upsertEscalaMinisterio({
+    id: scheduleId || undefined,
+    data_culto: dataCulto,
+    horario,
+    evento_nome: eventoNome,
+    ministerio,
+    voluntario_nome: voluntarioNome,
+    voluntario_id: voluntarioId,
+    status,
+    criado_por: criadoPor,
+  });
+  if (!res?.ok || !res.row) {
+    if (btn) btn.disabled = false;
+    showToast(res?.error || 'Não foi possível salvar a escala no Supabase.', 'error');
+    return;
+  }
+  const existing = appState.ministrySchedules || [];
+  const nextSchedules = scheduleId
+    ? existing.map((s) => (String(s.id) === scheduleId ? res.row : s))
+    : [...existing, res.row];
+  persist({ ...appState, ministrySchedules: nextSchedules });
+  closeModal();
+  const conflicts = detectScheduleConflicts(nextSchedules);
+  showToast(
+    conflicts.has(String(res.row.id || ''))
+      ? 'Escala salva — atenção: conflito detectado no mesmo dia e horário.'
+      : scheduleId
+        ? 'Escala atualizada.'
+        : 'Escala registrada.',
+    conflicts.has(String(res.row.id || '')) ? 'default' : 'success'
+  );
+  renderApp();
+}
+
 async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
@@ -8974,6 +9733,18 @@ async function handleSubmit(event) {
   if (formId === 'form-cell-checkin') {
     event.preventDefault();
     await submitCellCheckin(form);
+    return;
+  }
+
+  if (formId === 'form-governance-doc') {
+    event.preventDefault();
+    await submitGovernanceDoc(form);
+    return;
+  }
+
+  if (formId === 'form-ministry-schedule') {
+    event.preventDefault();
+    await submitMinistrySchedule(form);
     return;
   }
 
