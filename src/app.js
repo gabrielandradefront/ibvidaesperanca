@@ -1607,6 +1607,22 @@ function resolveMembershipSector(req) {
 }
 
 const STAFF_ROLE_IDS = ['lider', 'supervisor', 'financeiro', 'pastor', 'desenvolvedor'];
+const MEMBER_ROLE_FOR_STAGE = new Set(['membro', 'lider', 'supervisor', 'pastor', 'desenvolvedor']);
+
+function normalizeStageOptionValue(rawStage) {
+  const clean = String(rawStage ?? '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  const match = MEMBER_STAGE_OPTIONS.find((opt) => opt.toLowerCase() === lower);
+  return match || clean;
+}
+
+function resolveMemberStage(rawStage, roleBase) {
+  const explicit = normalizeStageOptionValue(rawStage);
+  if (explicit) return explicit;
+  const roleId = normalizeRoleId(roleBase);
+  return MEMBER_ROLE_FOR_STAGE.has(roleId) ? 'Membro' : 'Visitante';
+}
 
 function formatNameFromEmail(email) {
   const local = String(email || '').split('@')[0] || '';
@@ -1639,7 +1655,8 @@ function getUnifiedMembershipRecords() {
       sector: sectorVal || linkedCell?.sector || '',
       cellId: cellIdVal || '',
       isActive: perm.ativo !== false,
-      estagioMembro: String(perm.estagio_membro || '').trim(),
+      estagioMembro: resolveMemberStage(perm.estagio_membro, roleId),
+      estagio_membro: String(perm.estagio_membro || '').trim() || null,
       dataNascimento: String(perm.data_nascimento || '').trim(),
       dataBatismo: String(perm.data_batismo || '').trim(),
       tipoEntrada: String(perm.tipo_entrada || '').trim(),
@@ -1664,13 +1681,22 @@ function getUnifiedMembershipRecords() {
         profileEmail: String(staffInfo.perm?.email || '').trim().toLowerCase(),
         isActive: staffInfo.isActive,
         estagioMembro: staffInfo.estagioMembro,
+        estagio_membro: staffInfo.estagio_membro,
         dataNascimento: staffInfo.dataNascimento,
         dataBatismo: staffInfo.dataBatismo,
         tipoEntrada: staffInfo.tipoEntrada,
         observacoesPastorais: staffInfo.observacoesPastorais,
       };
     }
-    return req;
+    const inferredStage = resolveMemberStage(
+      req.estagio_membro ?? req.estagioMembro,
+      req.role_base ?? req.roleId
+    );
+    return {
+      ...req,
+      estagioMembro: inferredStage,
+      estagio_membro: String(req.estagio_membro || req.estagioMembro || '').trim() || null,
+    };
   });
 
   const derivedMembers = [];
@@ -1684,6 +1710,7 @@ function getUnifiedMembershipRecords() {
       cellId,
       isActive,
       estagioMembro,
+      estagio_membro,
       dataNascimento,
       dataBatismo,
       tipoEntrada,
@@ -1700,6 +1727,7 @@ function getUnifiedMembershipRecords() {
       profileEmail: String(perm.email || '').trim().toLowerCase(),
       isActive,
       estagioMembro,
+      estagio_membro,
       dataNascimento,
       dataBatismo,
       tipoEntrada,
@@ -2088,11 +2116,9 @@ function renderMembershipQueue(canDecide = true) {
                           ? `<span class="member-role-badge">${escapeHtml(req.roleLabel)}</span>`
                           : ''
                       }
-                      ${
-                        req.estagioMembro
-                          ? `<span class="member-stage-chip">${escapeHtml(req.estagioMembro)}</span>`
-                          : ''
-                      }
+                      <span class="member-stage-chip">${escapeHtml(
+                        resolveMemberStage(req.estagio_membro ?? req.estagioMembro, req.role_base ?? req.roleId)
+                      )}</span>
                     </div>
                     <div class="meta-inline">
                       <span>${escapeHtml(req.reason)}</span>
@@ -2136,7 +2162,7 @@ function renderMembershipQueue(canDecide = true) {
                             class="btn btn-outline btn-sm"
                             data-action="open-member-document"
                             data-name="${escapeHtml(req.fullName || '')}"
-                            data-stage="${escapeHtml(req.estagioMembro || 'Membro')}"
+                            data-stage="${escapeHtml(resolveMemberStage(req.estagio_membro ?? req.estagioMembro, req.role_base ?? req.roleId))}"
                             data-baptism="${escapeHtml(req.dataBatismo || '')}"
                           >
                             ${icon('fileText', 14)}
@@ -6043,16 +6069,29 @@ function renderModal() {
               <span style="font-size:12px; color:var(--text-muted);">${escapeHtml(targetProfile.email)}${targetProfile.createdAt ? ` · Pedido em ${escapeHtml(formatDateBR(targetProfile.createdAt))}` : ''}</span>
             </div>
 
-            <div class="field">
-              <label class="label" for="approve-role">Função</label>
-              <select class="select" id="approve-role" name="roleBase" required>
-                ${roleOptions
-                  .map(
-                    (opt) =>
-                      `<option value="${escapeHtml(opt.id)}" ${chosenRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
-                  )
-                  .join('')}
-              </select>
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="approve-role">Função</label>
+                <select class="select" id="approve-role" name="roleBase" required>
+                  ${roleOptions
+                    .map(
+                      (opt) =>
+                        `<option value="${escapeHtml(opt.id)}" ${chosenRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                    )
+                    .join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label class="label" for="approve-stage">Estágio do membro</label>
+                <select class="select" id="approve-stage" name="estagio_membro">
+                  ${MEMBER_STAGE_OPTIONS.map((stage) => {
+                    const selectedStage =
+                      normalizeStageOptionValue(ui.modal.estagioMembro || targetProfile.estagio_membro) || 'Membro';
+                    const isSelected = selectedStage.toLowerCase() === stage.toLowerCase();
+                    return `<option value="${escapeHtml(stage)}" ${isSelected ? 'selected' : ''}>${escapeHtml(stage)}</option>`;
+                  }).join('')}
+                </select>
+              </div>
             </div>
 
             <div class="field" id="approve-sector-wrap" style="${needsSector ? '' : 'display:none;'}">
@@ -6168,9 +6207,11 @@ function renderModal() {
     }
     const memberName = ui.modal.nome !== undefined ? ui.modal.nome : String(targetProfile.nome || '').trim();
     const chosenRole = normalizeRoleId(ui.modal.roleBase || targetProfile.role_base || targetProfile.baseRole || 'membro');
-    const chosenStage = ui.modal.estagioMembro !== undefined
-      ? ui.modal.estagioMembro
-      : String(targetProfile.estagio_membro || '').trim();
+    const chosenStage = normalizeStageOptionValue(
+      ui.modal.estagioMembro !== undefined
+        ? ui.modal.estagioMembro
+        : String(targetProfile.estagio_membro || '').trim()
+    );
     const chosenSector = SECTORS.includes(ui.modal.sector) ? ui.modal.sector : '';
     const chosenCellId = ui.modal.cellId ? String(ui.modal.cellId) : '';
     const isActive = ui.modal.ativo !== false;
@@ -6228,10 +6269,15 @@ function renderModal() {
               <div class="field">
                 <label class="label" for="edit-member-stage">Estágio do membro</label>
                 <select class="select" id="edit-member-stage" name="estagio_membro">
-                  <option value="">Não informado</option>
+                  <option value="" ${!chosenStage ? 'selected' : ''}>Não informado</option>
+                  ${
+                    chosenStage && !MEMBER_STAGE_OPTIONS.some((s) => s.toLowerCase() === chosenStage.toLowerCase())
+                      ? `<option value="${escapeHtml(chosenStage)}" selected>${escapeHtml(chosenStage)}</option>`
+                      : ''
+                  }
                   ${MEMBER_STAGE_OPTIONS.map(
                     (stage) =>
-                      `<option value="${escapeHtml(stage)}" ${chosenStage === stage ? 'selected' : ''}>${escapeHtml(stage)}</option>`
+                      `<option value="${escapeHtml(stage)}" ${chosenStage.toLowerCase() === stage.toLowerCase() ? 'selected' : ''}>${escapeHtml(stage)}</option>`
                   ).join('')}
                 </select>
               </div>
@@ -7339,11 +7385,19 @@ async function handleClick(event) {
       showToast('Apenas Pastores e Desenvolvedores podem aprovar cadastros.', 'error');
       return;
     }
+    const approveId = target.dataset.id || '';
+    const approveEmail = String(target.dataset.email || '').trim().toLowerCase();
+    const targetProfile = (appState.emailPermissions || []).find(
+      (p) =>
+        (approveId && String(p.id) === String(approveId)) ||
+        String(p.email || '').trim().toLowerCase() === approveEmail
+    );
     ui.modal = {
       type: 'approve-signup',
-      id: target.dataset.id || '',
-      email: String(target.dataset.email || '').trim().toLowerCase(),
+      id: approveId,
+      email: approveEmail,
       roleBase: 'membro',
+      estagioMembro: normalizeStageOptionValue(targetProfile?.estagio_membro) || 'Membro',
       sector: '',
       cellId: '',
     };
@@ -7556,7 +7610,9 @@ async function handleClick(event) {
       email: String(targetProfile.email || '').trim().toLowerCase(),
       nome: String(targetProfile.nome || '').trim(),
       roleBase,
-      estagioMembro: String(targetProfile.estagio_membro || '').trim(),
+      estagioMembro:
+        normalizeStageOptionValue(targetProfile.estagio_membro) ||
+        resolveMemberStage('', roleBase),
       sector: SECTORS.includes(rawSector) ? rawSector : '',
       cellId: rawCellId ? String(rawCellId) : '',
       ativo: targetProfile.ativo !== false,
@@ -8754,6 +8810,11 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'approve-stage' && ui.modal?.type === 'approve-signup') {
+    ui.modal.estagioMembro = String(el.value || '').trim();
+    return;
+  }
+
   if (el.id === 'edit-member-stage' && ui.modal?.type === 'edit-member') {
     ui.modal.estagioMembro = String(el.value || '').trim();
     return;
@@ -9314,11 +9375,20 @@ async function submitApproveSignup(form, triggerBtn = null) {
   }
 
   const existing = list[matchIdx];
+  const chosenApproveStageRaw = String(
+    data.get('estagio_membro') ?? ui.modal?.estagioMembro ?? existing.estagio_membro ?? ''
+  ).trim();
+  const estagioMembro = chosenApproveStageRaw
+    ? chosenApproveStageRaw.toLowerCase() === 'membro'
+      ? 'membro'
+      : chosenApproveStageRaw
+    : 'membro';
   const updatedProfile = {
     ...existing,
     email: String(existing.email || emailKey).trim().toLowerCase(),
     baseRole: roleBase,
     role_base: roleBase,
+    estagio_membro: estagioMembro,
     sector,
     setor_designado: sector,
     cellId,
@@ -9351,6 +9421,7 @@ async function submitApproveSignup(form, triggerBtn = null) {
     savedProfile = {
       ...updatedProfile,
       ...remoteRes.row,
+      estagio_membro: remoteRes.row.estagio_membro ?? estagioMembro,
       status_aprovacao: 'aprovado',
       ativo: true,
       recusado_em: null,
@@ -9496,20 +9567,36 @@ async function submitEditMember(form, triggerBtn = null) {
       ...updatedProfile,
       ...remoteRes.row,
       nome: remoteRes.row.nome || nome,
+      estagio_membro: remoteRes.row.estagio_membro ?? estagioMembro,
       ativo,
       status_aprovacao: 'aprovado',
     };
   }
 
-  const nextPermissions = list.map((p, idx) => (idx === matchIdx ? savedProfile : p));
+  const savedStage = savedProfile.estagio_membro ?? estagioMembro ?? null;
   const savedEmail = String(savedProfile.email || '').trim().toLowerCase();
-  const nextRequests = nome
-    ? (appState.membershipRequests || []).map((r) =>
-        String(r?.email || '').trim().toLowerCase() === savedEmail
-          ? { ...r, fullName: nome }
-          : r
-      )
-    : appState.membershipRequests;
+  const nextPermissions = list.map((p, idx) =>
+    idx === matchIdx ? { ...savedProfile, estagio_membro: savedStage } : p
+  );
+  const nextRequests = (appState.membershipRequests || []).map((r) => {
+    if (String(r?.email || '').trim().toLowerCase() !== savedEmail) return r;
+    return {
+      ...r,
+      ...(nome ? { fullName: nome } : {}),
+      estagio_membro: savedStage,
+      estagioMembro: resolveMemberStage(savedStage, roleBase),
+    };
+  });
+  if (
+    ui.authUser &&
+    String(ui.authUser.email || '').trim().toLowerCase() === savedEmail
+  ) {
+    ui.authUser = {
+      ...ui.authUser,
+      ...(nome ? { nome } : {}),
+      estagio_membro: savedStage,
+    };
+  }
   persist({ ...appState, emailPermissions: nextPermissions, membershipRequests: nextRequests });
   closeModal();
   showToast('Dados do membro atualizados.', 'success');
@@ -10535,10 +10622,51 @@ async function handleSubmit(event) {
       isRemoteUpdated = !remoteRes.localOnly;
     }
     setRejectedTimestamp('req', decisionId, refusedIso);
-    const membershipRequests = appState.membershipRequests.map((r) =>
-      r.id === decisionId ? { ...r, status: decisionStatus, decisionNote, recusado_em: refusedIso } : r
-    );
-    persist({ ...appState, membershipRequests });
+    const targetReq = appState.membershipRequests.find((r) => r.id === decisionId);
+    const targetEmail = String(targetReq?.email || '').trim().toLowerCase();
+    let nextEmailPermissions = appState.emailPermissions || [];
+    if (decisionStatus === 'aprovada' && targetEmail) {
+      const pIdx = nextEmailPermissions.findIndex(
+        (p) => String(p?.email || '').trim().toLowerCase() === targetEmail
+      );
+      if (pIdx >= 0) {
+        const existingPerm = nextEmailPermissions[pIdx];
+        const nextPermStage = String(existingPerm.estagio_membro || '').trim() || 'membro';
+        if (!existingPerm.estagio_membro) {
+          const updatedPerm = { ...existingPerm, estagio_membro: nextPermStage };
+          if (ui.authUser) {
+            const pRes = await updatePerfilAcesso(updatedPerm, getActiveScope().baseRole);
+            if (pRes?.ok && pRes.row) {
+              nextEmailPermissions = nextEmailPermissions.map((p, i) =>
+                i === pIdx
+                  ? { ...updatedPerm, ...pRes.row, estagio_membro: pRes.row.estagio_membro ?? nextPermStage }
+                  : p
+              );
+            } else {
+              nextEmailPermissions = nextEmailPermissions.map((p, i) => (i === pIdx ? updatedPerm : p));
+            }
+          } else {
+            nextEmailPermissions = nextEmailPermissions.map((p, i) => (i === pIdx ? updatedPerm : p));
+          }
+        }
+      }
+    }
+    const membershipRequests = appState.membershipRequests.map((r) => {
+      if (r.id !== decisionId) return r;
+      if (decisionStatus === 'aprovada') {
+        const nextStage = String(r.estagio_membro || r.estagioMembro || '').trim() || 'membro';
+        return {
+          ...r,
+          status: decisionStatus,
+          decisionNote,
+          recusado_em: refusedIso,
+          estagio_membro: nextStage,
+          estagioMembro: normalizeStageOptionValue(nextStage),
+        };
+      }
+      return { ...r, status: decisionStatus, decisionNote, recusado_em: refusedIso };
+    });
+    persist({ ...appState, membershipRequests, emailPermissions: nextEmailPermissions });
     const msg = decisionStatus === 'aprovada' ? 'Solicitação aprovada.' : 'Solicitação recusada.';
     closeModal();
     showToast(msg, 'success');
