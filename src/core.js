@@ -34,6 +34,17 @@ export const DEFAULT_EXPENSE_CATEGORIES = [
   'Manutenção',
 ];
 
+export const COST_CENTER_OPTIONS = [
+  'Geral (Caixa Livre)',
+  'Missões',
+  'Ação Social',
+  'Obras e Estrutura',
+  'Cantina',
+  'Jovens / Ministérios',
+];
+
+export const DEFAULT_COST_CENTER = COST_CENTER_OPTIONS[0];
+
 export const EDITORIAL_IMAGES = {
   festiveBanner: '/src/assets/images/ibve_festive_worship_banner_1798254633039.jpg',
   worshipHall: '/src/assets/images/ibve_worship_hall_1798251381555.jpg',
@@ -632,6 +643,7 @@ function createSeedState() {
         decisionNote: 'Recebido em assembleia ordinária.',
       },
     ],
+    financeClosings: [],
     financeTransactions: [
       {
         id: 'fin_01',
@@ -896,9 +908,87 @@ export function computeFinanceTotals(transactions) {
   };
 }
 
+/**
+ * Calcula totais financeiros agrupados por Centro de Custo.
+ * @param {any[]} transactions
+ */
+export function computeCostCenterBalances(transactions) {
+  const buckets = new Map();
+  for (const name of COST_CENTER_OPTIONS) {
+    buckets.set(name, { costCenter: name, income: 0, expense: 0, balance: 0, count: 0 });
+  }
+  for (const tx of transactions || []) {
+    const rawCenter = String(tx?.centroCusto || tx?.centro_custo || '').trim();
+    const costCenter = COST_CENTER_OPTIONS.includes(rawCenter) ? rawCenter : DEFAULT_COST_CENTER;
+    if (!buckets.has(costCenter)) {
+      buckets.set(costCenter, { costCenter, income: 0, expense: 0, balance: 0, count: 0 });
+    }
+    const bucket = buckets.get(costCenter);
+    const amount = Number(tx?.amount || 0);
+    if (tx?.type === 'entrada') bucket.income += amount;
+    if (tx?.type === 'saida') bucket.expense += amount;
+    bucket.balance = bucket.income - bucket.expense;
+    bucket.count += 1;
+  }
+  return Array.from(buckets.values());
+}
+
+/**
+ * Calcula o snapshot de fechamento mensal (prestação de contas) para YYYY-MM.
+ * @param {any[]} allTransactions
+ * @param {string} monthRef Formato YYYY-MM
+ */
+export function computeMonthlyClosingSnapshot(allTransactions, monthRef) {
+  const ym = /^\d{4}-\d{2}$/.test(String(monthRef || '').trim())
+    ? String(monthRef).trim()
+    : new Date().toISOString().slice(0, 7);
+  const startDate = `${ym}-01`;
+  const previousTxs = [];
+  const monthTxs = [];
+  const upToEndTxs = [];
+
+  for (const tx of allTransactions || []) {
+    const d = String(tx?.date || '').slice(0, 10);
+    if (!d) continue;
+    const txYm = d.slice(0, 7);
+    if (d < startDate) {
+      previousTxs.push(tx);
+      upToEndTxs.push(tx);
+    } else if (txYm === ym) {
+      monthTxs.push(tx);
+      upToEndTxs.push(tx);
+    }
+  }
+
+  const prevTotals = computeFinanceTotals(previousTxs);
+  const monthTotals = computeFinanceTotals(monthTxs);
+  const monthCenters = computeCostCenterBalances(monthTxs);
+  const cumulativeCenters = computeCostCenterBalances(upToEndTxs);
+  const cumByName = new Map(cumulativeCenters.map((c) => [c.costCenter, c]));
+
+  const costCenters = monthCenters.map((c) => ({
+    costCenter: c.costCenter,
+    income: c.income,
+    expense: c.expense,
+    balance: c.balance,
+    cumulativeBalance: cumByName.get(c.costCenter)?.balance ?? c.balance,
+    count: c.count,
+  }));
+
+  return {
+    mes_referencia: ym,
+    saldo_anterior: prevTotals.balance,
+    total_entradas: monthTotals.income,
+    total_saidas: monthTotals.expense,
+    saldo_final: prevTotals.balance + monthTotals.income - monthTotals.expense,
+    quantidade_lancamentos: monthTxs.length,
+    resumo_centros_custo: costCenters,
+  };
+}
+
 export function normalizeRoleId(roleId) {
   const raw = String(roleId || '').trim().toLowerCase();
-  if (raw === 'admin') return 'financeiro';
+  if (raw === 'admin' || raw === 'assistente_financeiro') return 'financeiro';
   if (ROLE_ORDER.includes(raw)) return raw;
   return 'visitante';
 }
@@ -1122,12 +1212,40 @@ export function normalizeState(raw) {
       return normalized;
     })(),
     membershipRequests: Array.isArray(raw.membershipRequests) ? raw.membershipRequests : seed.membershipRequests,
+    financeClosings: Array.isArray(raw.financeClosings)
+      ? raw.financeClosings
+          .filter((item) => item && item.mes_referencia)
+          .map((item) => ({
+            id: item.id ? String(item.id) : '',
+            mes_referencia: String(item.mes_referencia || '').slice(0, 7),
+            saldo_anterior: Number(item.saldo_anterior || 0),
+            total_entradas: Number(item.total_entradas || 0),
+            total_saidas: Number(item.total_saidas || 0),
+            saldo_final: Number(item.saldo_final || 0),
+            resumo_centros_custo: Array.isArray(item.resumo_centros_custo)
+              ? item.resumo_centros_custo
+              : [],
+            fechado_por: item.fechado_por ? String(item.fechado_por) : null,
+            fechado_em: item.fechado_em || item.updated_at || item.created_at || null,
+          }))
+      : [],
     financeTransactions: Array.isArray(raw.financeTransactions)
-      ? raw.financeTransactions.map((tx) => ({
-          costType: tx.type === 'saida' ? (tx.costType || 'flexivel') : null,
-          receipt: tx.receipt || null,
-          ...tx,
-        }))
+      ? raw.financeTransactions.map((tx) => {
+          const rawCenter = String(tx.centroCusto || tx.centro_custo || '').trim();
+          const centroCusto = COST_CENTER_OPTIONS.includes(rawCenter)
+            ? rawCenter
+            : DEFAULT_COST_CENTER;
+          const comprovanteUrl = String(tx.comprovanteUrl || tx.comprovante_url || '').trim();
+          return {
+            costType: tx.type === 'saida' ? (tx.costType || 'flexivel') : null,
+            receipt: tx.receipt || null,
+            ...tx,
+            centroCusto,
+            centro_custo: centroCusto,
+            comprovanteUrl,
+            comprovante_url: comprovanteUrl || null,
+          };
+        })
       : seed.financeTransactions,
     cellPrayerRequests: Array.isArray(raw.cellPrayerRequests)
       ? raw.cellPrayerRequests

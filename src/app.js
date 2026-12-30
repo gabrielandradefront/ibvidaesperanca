@@ -12,6 +12,8 @@ import {
   ALERT_RULES,
   DEFAULT_INCOME_SOURCES,
   DEFAULT_EXPENSE_CATEGORIES,
+  COST_CENTER_OPTIONS,
+  DEFAULT_COST_CENTER,
   PASTORAL_BODY,
   IBVE_MINISTRY_HIGHLIGHTS,
   WEEKDAY_OPTIONS,
@@ -34,6 +36,8 @@ import {
   getCellSummary,
   collectAllAlerts,
   computeFinanceTotals,
+  computeCostCenterBalances,
+  computeMonthlyClosingSnapshot,
   serializeBackupJson,
   parseBackupJson,
   formatBRL,
@@ -67,6 +71,7 @@ import {
   insertCategoriaGasto,
   deleteCategoriaGasto,
   upsertLancamentoFinanceiro,
+  upsertFechamentoFinanceiro,
   deleteLancamentoFinanceiro,
   upsertSimulacaoFinanceira,
   deleteSimulacaoFinanceira,
@@ -127,6 +132,7 @@ const ui = {
   membershipSort: 'recentes', // 'az' | 'za' | 'recentes' | 'antigos'
   membershipPopoverOpen: false,
   financeFilter: 'todos',
+  financeCostCenterFilter: 'todos',
   financePeriod: 'todos', // 'todos' | 'YYYY-MM'
   financeSubTab: 'caixa', // 'caixa' | 'simulador'
   lastFinanceConfirmation: '',
@@ -897,6 +903,7 @@ async function syncFromSupabase(silent = false) {
       ...(res.patch.financeSources ? { financeSources: res.patch.financeSources } : {}),
       ...(res.patch.expenseCategories ? { expenseCategories: res.patch.expenseCategories } : {}),
       ...(res.patch.financeTransactions ? { financeTransactions: res.patch.financeTransactions } : {}),
+      ...(res.patch.financeClosings ? { financeClosings: res.patch.financeClosings } : {}),
       ...(res.patch.financeScenarios ? { financeScenarios: res.patch.financeScenarios } : {}),
       ...(res.patch.membershipRequests
         ? {
@@ -2348,6 +2355,26 @@ function renderFinanceComparisonChart(allTxs, selectedPeriod) {
   `;
 }
 
+function isSafeExternalUrl(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function getTxCostCenter(tx) {
+  const raw = String(tx?.centroCusto || tx?.centro_custo || '').trim();
+  return COST_CENTER_OPTIONS.includes(raw) ? raw : DEFAULT_COST_CENTER;
+}
+
+function canViewFinanceClosing() {
+  return getRoleLevel(ui.role) >= getRoleLevel('financeiro');
+}
+
 function renderFinanceView(canEdit = false) {
   const allTxs = appState.financeTransactions || [];
   const periods = getFinancePeriods(allTxs);
@@ -2360,13 +2387,37 @@ function renderFinanceView(canEdit = false) {
       ? allTxs
       : allTxs.filter((t) => String(t.date || '').slice(0, 7) === activePeriod);
 
+  const activeCostCenter =
+    ui.financeCostCenterFilter !== 'todos' &&
+    COST_CENTER_OPTIONS.includes(ui.financeCostCenterFilter)
+      ? ui.financeCostCenterFilter
+      : 'todos';
+  const costCenterBalances = computeCostCenterBalances(periodTxs);
   const totals = computeFinanceTotals(ui.financeSubTab === 'simulador' ? allTxs : periodTxs);
 
   const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
   const expenseCats = appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
   const sorted = [...periodTxs].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const filtered =
+  const filteredByType =
     ui.financeFilter === 'todos' ? sorted : sorted.filter((t) => t.type === ui.financeFilter);
+  const filtered =
+    activeCostCenter === 'todos'
+      ? filteredByType
+      : filteredByType.filter((t) => getTxCostCenter(t) === activeCostCenter);
+
+  const headerActions = `
+    <div class="row-wrap" style="gap:8px; align-items:center;">
+      ${
+        canViewFinanceClosing()
+          ? `<button type="button" class="btn btn-outline btn-sm" data-action="open-finance-closing">
+              ${icon('clipboard', 15)}
+              <span>Fechamento do Mês</span>
+            </button>`
+          : ''
+      }
+      ${renderDownloadMetricsButton('financeiro')}
+    </div>
+  `;
 
   const periodBar =
     periods.length > 0
@@ -2438,6 +2489,38 @@ function renderFinanceView(canEdit = false) {
     </div>
   `;
 
+  const costCenterSummary = `
+    <section class="card stack-sm" aria-label="Saldo por Centro de Custo">
+      <div class="row-between" style="flex-wrap:wrap; gap:6px; align-items:center;">
+        <h2 class="section-title" style="margin:0; font-size:14px;">Saldo por Centro de Custo</h2>
+        ${
+          activeCostCenter !== 'todos'
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="filter-finance-cost-center" data-value="todos">Mostrar todos</button>`
+            : `<span style="font-size:11px; color:var(--text-muted);">Clique em uma verba para filtrar</span>`
+        }
+      </div>
+      <div class="cost-center-grid">
+        ${costCenterBalances
+          .map((item) => {
+            const isSelected = activeCostCenter === item.costCenter;
+            return `
+              <button
+                type="button"
+                class="cost-center-card ${isSelected ? 'is-active' : ''}"
+                data-action="filter-finance-cost-center"
+                data-value="${escapeHtml(isSelected ? 'todos' : item.costCenter)}"
+              >
+                <span class="cost-center-card-name">${escapeHtml(item.costCenter)}</span>
+                <span class="cost-center-card-balance ${item.balance >= 0 ? 'stat-green' : 'stat-danger'}">${escapeHtml(formatBRL(item.balance))}</span>
+                <span class="cost-center-card-meta">Ent.: ${escapeHtml(formatBRL(item.income))} · Saí.: ${escapeHtml(formatBRL(item.expense))}</span>
+              </button>
+            `;
+          })
+          .join('')}
+      </div>
+    </section>
+  `;
+
   const subTabNav = `
     <div class="filter-bar">
       <div class="segmented" role="tablist" aria-label="Alternar caixa real e simulador">
@@ -2456,7 +2539,7 @@ function renderFinanceView(canEdit = false) {
       <div class="page-header">
         <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
           <h1 class="page-title">Financeiro</h1>
-          ${renderDownloadMetricsButton('financeiro')}
+          ${headerActions}
         </div>
       </div>
       ${kpiStrip}
@@ -2470,13 +2553,14 @@ function renderFinanceView(canEdit = false) {
     <div class="page-header">
       <div class="row-between" style="flex-wrap:wrap; gap:10px; align-items:center;">
         <h1 class="page-title">Financeiro</h1>
-        ${renderDownloadMetricsButton('financeiro')}
+        ${headerActions}
       </div>
     </div>
 
     ${kpiStrip}
     ${quickActionsBar}
     ${periodBar}
+    ${costCenterSummary}
     ${renderFinanceComparisonChart(allTxs, activePeriod)}
     ${subTabNav}
 
@@ -2484,17 +2568,24 @@ function renderFinanceView(canEdit = false) {
       <summary>
         <div class="summary-left">
           <span class="summary-title">${icon('wallet', 16)} Lançamentos recentes</span>
-          <span class="summary-sub">${filtered.length} registro(s)${activePeriod !== 'todos' ? ` · ${escapeHtml(formatMonthYearLabel(activePeriod))}` : ''}</span>
+          <span class="summary-sub">${filtered.length} registro(s)${activePeriod !== 'todos' ? ` · ${escapeHtml(formatMonthYearLabel(activePeriod))}` : ''}${activeCostCenter !== 'todos' ? ` · ${escapeHtml(activeCostCenter)}` : ''}</span>
         </div>
         <span class="summary-chevron">${icon('chevronDown', 18)}</span>
       </summary>
       <div class="collapsible-body">
-        <div class="filter-bar" style="padding:14px 0 8px;">
+        <div class="filter-bar row-between" style="padding:14px 0 8px; flex-wrap:wrap; gap:8px; align-items:center;">
           <div class="segmented" role="tablist" aria-label="Filtrar lançamentos financeiros">
             <button type="button" class="seg-btn ${ui.financeFilter === 'todos' ? 'is-active' : ''}" data-action="filter-finance" data-value="todos">Todos</button>
             <button type="button" class="seg-btn ${ui.financeFilter === 'entrada' ? 'is-active' : ''}" data-action="filter-finance" data-value="entrada">Entradas</button>
             <button type="button" class="seg-btn ${ui.financeFilter === 'saida' ? 'is-active' : ''}" data-action="filter-finance" data-value="saida">Saídas</button>
           </div>
+          <select id="finance-cost-center-filter" class="select" style="width:auto; min-width:190px; min-height:36px; font-size:12px;" aria-label="Filtrar por Centro de Custo">
+            <option value="todos" ${activeCostCenter === 'todos' ? 'selected' : ''}>Todos os centros de custo</option>
+            ${COST_CENTER_OPTIONS.map(
+              (cc) =>
+                `<option value="${escapeHtml(cc)}" ${activeCostCenter === cc ? 'selected' : ''}>${escapeHtml(cc)}</option>`
+            ).join('')}
+          </select>
         </div>
 
         ${
@@ -2505,19 +2596,30 @@ function renderFinanceView(canEdit = false) {
               .map((tx) => {
                 const isConfirming = ui.confirmDelete?.type === 'tx' && ui.confirmDelete?.id === tx.id;
                 const isIncome = tx.type === 'entrada';
+                const costCenter = getTxCostCenter(tx);
+                const receiptUrl = String(tx.comprovanteUrl || tx.comprovante_url || '').trim();
+                const hasSafeUrl = isSafeExternalUrl(receiptUrl);
                 const hasReceipt = Boolean(tx.receipt?.dataUrl || tx.receipt?.storagePath);
+                const receiptUrlLink = hasSafeUrl
+                  ? `<a href="${escapeHtml(receiptUrl)}" target="_blank" rel="noopener noreferrer" class="receipt-link" title="Abrir link do comprovante">
+                      ${icon('fileText', 13)}
+                      <span>Link</span>
+                    </a>`
+                  : '';
                 const receiptAction = hasReceipt
                   ? `<button type="button" class="receipt-link" data-action="download-receipt" data-id="${escapeHtml(tx.id)}" title="${escapeHtml(tx.receipt.fileName || 'nota.pdf')}">
                       ${icon('fileText', 13)}
                       <span>PDF</span>
                     </button>`
-                  : canEdit
+                  : canEdit && !hasSafeUrl
                     ? `<label class="btn btn-outline btn-sm" style="cursor:pointer; min-height:28px; padding:2px 8px; font-size:11px;">
                         ${icon('upload', 12)}
                         <span>PDF</span>
                         <input type="file" class="file-input-hidden" data-action="attach-receipt" data-id="${escapeHtml(tx.id)}" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" />
                       </label>`
-                    : `<span class="tx-status-muted">Sem PDF</span>`;
+                    : !hasSafeUrl
+                      ? `<span class="tx-status-muted">Sem comprovante</span>`
+                      : '';
                 const originText = tx.description
                   ? tx.category && tx.description !== tx.category
                     ? `${tx.category} — ${tx.description}`
@@ -2530,6 +2632,8 @@ function renderFinanceView(canEdit = false) {
                       <span class="recent-tx-date">${escapeHtml(formatDateBR(tx.date))}</span>
                       <span class="recent-tx-sep" aria-hidden="true">·</span>
                       <span class="recent-tx-title" style="white-space:normal;">${escapeHtml(originText)}</span>
+                      <span class="recent-tx-sep" aria-hidden="true">·</span>
+                      <span class="cost-center-chip">${escapeHtml(costCenter)}</span>
                       ${
                         payMethod
                           ? `<span class="recent-tx-sep" aria-hidden="true">·</span><span class="pay-chip">${escapeHtml(payMethod)}</span>`
@@ -2541,6 +2645,7 @@ function renderFinanceView(canEdit = false) {
                         ${isIncome ? '+' : '-'} ${escapeHtml(formatBRL(tx.amount))}
                       </span>
                       <span class="recent-tx-sep" aria-hidden="true">·</span>
+                      ${receiptUrlLink}
                       ${receiptAction}
                       ${
                         canEdit
@@ -2549,7 +2654,10 @@ function renderFinanceView(canEdit = false) {
                                 <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete">Sim</button>
                                 <button type="button" class="btn btn-outline btn-sm" data-action="cancel-delete">Não</button>
                               </div>`
-                            : `<button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="tx" data-id="${escapeHtml(tx.id)}" aria-label="Excluir lançamento">
+                            : `<button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="edit-finance-entry" data-id="${escapeHtml(tx.id)}" aria-label="Editar lançamento" title="Editar">
+                                ${icon('edit', 14)}
+                              </button>
+                              <button type="button" class="btn btn-ghost btn-sm" style="padding:4px 6px;" data-action="ask-delete" data-type="tx" data-id="${escapeHtml(tx.id)}" aria-label="Excluir lançamento" title="Excluir">
                                 ${icon('trash', 14)}
                               </button>`
                           : ''
@@ -2561,7 +2669,7 @@ function renderFinanceView(canEdit = false) {
               .join('')}
           </div>
         `
-            : `<div class="empty-state">${icon('wallet', 24)}<span>Nenhum lançamento registrado ainda.</span></div>`
+            : `<div class="empty-state">${icon('wallet', 24)}<span>Nenhum lançamento registrado para o filtro selecionado.</span></div>`
         }
       </div>
     </details>
@@ -4871,24 +4979,141 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'finance-closing') {
+    if (!canViewFinanceClosing()) {
+      closeModal();
+      return;
+    }
+    const monthRef = /^\d{4}-\d{2}$/.test(String(ui.modal.monthRef || ''))
+      ? ui.modal.monthRef
+      : todayIso().slice(0, 7);
+    const snapshot = computeMonthlyClosingSnapshot(appState.financeTransactions || [], monthRef);
+    const savedClosing = (appState.financeClosings || []).find(
+      (c) => String(c.mes_referencia || '').slice(0, 7) === monthRef
+    );
+    const monthLabel = formatMonthYearLabel(monthRef);
+    const saving = Boolean(ui.modal.saving);
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" style="max-width:740px;" role="dialog" aria-modal="true" aria-labelledby="modal-title-fin-closing">
+          <div class="closing-print-header">
+            <h2 style="margin:0; font-size:18px; color:#1700B8;">Igreja Batista Vida e Esperança — IBVE</h2>
+            <p style="margin:4px 0 0; font-size:13px; color:#374151;">Prestação de Contas Mensal · Referência: <strong>${escapeHtml(monthLabel)} (${escapeHtml(monthRef)})</strong></p>
+            <p style="margin:2px 0 0; font-size:11px; color:#6B7280;">Emitido em ${escapeHtml(formatDateBR(todayIso()))}</p>
+          </div>
+          <div class="modal-head no-print">
+            <h2 class="modal-title" id="modal-title-fin-closing">Fechamento do Mês</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar" ${saving ? 'disabled' : ''}>${icon('x', 18)}</button>
+          </div>
+
+          <div class="stack-md">
+            <div class="row-between no-print" style="flex-wrap:wrap; gap:10px; align-items:flex-end;">
+              <div class="field" style="min-width:190px; margin:0;">
+                <label class="label" for="closing-month-input">Mês de referência</label>
+                <input class="input" id="closing-month-input" type="month" value="${escapeHtml(monthRef)}" />
+              </div>
+              <div class="row-wrap" style="gap:8px; align-items:center;">
+                ${
+                  savedClosing
+                    ? `<span class="closing-saved-badge">${icon('check', 12)} Fechado${savedClosing.fechado_em ? ` em ${escapeHtml(formatDateBR(String(savedClosing.fechado_em).slice(0, 10)))}` : ''}</span>`
+                    : `<span style="font-size:12px; color:var(--text-muted);">Ainda não registrado</span>`
+                }
+              </div>
+            </div>
+
+            <div class="closing-summary-grid" aria-label="Totais do fechamento mensal">
+              <div class="closing-kpi">
+                <span class="closing-kpi-label">Saldo anterior</span>
+                <span class="closing-kpi-val ${snapshot.saldo_anterior >= 0 ? '' : 'stat-danger'}">${escapeHtml(formatBRL(snapshot.saldo_anterior))}</span>
+              </div>
+              <div class="closing-kpi">
+                <span class="closing-kpi-label">Total de entradas</span>
+                <span class="closing-kpi-val stat-green">${escapeHtml(formatBRL(snapshot.total_entradas))}</span>
+              </div>
+              <div class="closing-kpi">
+                <span class="closing-kpi-label">Total de saídas</span>
+                <span class="closing-kpi-val stat-danger">${escapeHtml(formatBRL(snapshot.total_saidas))}</span>
+              </div>
+              <div class="closing-kpi">
+                <span class="closing-kpi-label">Saldo final</span>
+                <span class="closing-kpi-val ${snapshot.saldo_final >= 0 ? 'stat-green' : 'stat-danger'}">${escapeHtml(formatBRL(snapshot.saldo_final))}</span>
+              </div>
+            </div>
+
+            <div class="stack-sm">
+              <span class="label" style="margin:0;">Resumo por Centro de Custo (${escapeHtml(monthLabel)})</span>
+              <div class="closing-table-wrap">
+                <table class="closing-table">
+                  <thead>
+                    <tr>
+                      <th>Centro de Custo</th>
+                      <th class="num">Entradas</th>
+                      <th class="num">Saídas</th>
+                      <th class="num">Resultado do mês</th>
+                      <th class="num">Saldo acumulado</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${snapshot.resumo_centros_custo
+                      .map(
+                        (row) => `
+                        <tr>
+                          <td><strong>${escapeHtml(row.costCenter)}</strong></td>
+                          <td class="num stat-green">${escapeHtml(formatBRL(row.income))}</td>
+                          <td class="num stat-danger">${escapeHtml(formatBRL(row.expense))}</td>
+                          <td class="num ${row.balance >= 0 ? 'stat-green' : 'stat-danger'}">${escapeHtml(formatBRL(row.balance))}</td>
+                          <td class="num ${row.cumulativeBalance >= 0 ? '' : 'stat-danger'}"><strong>${escapeHtml(formatBRL(row.cumulativeBalance))}</strong></td>
+                        </tr>
+                      `
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>
+              <span class="field-hint">${snapshot.quantidade_lancamentos} lançamento(s) registrado(s) em ${escapeHtml(monthLabel)}.</span>
+            </div>
+
+            <div class="row-wrap no-print" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline btn-sm" data-action="print-finance-closing">
+                ${icon('fileText', 15)}
+                <span>Imprimir / Exportar resumo (PDF)</span>
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" data-action="confirm-finance-closing" ${saving ? 'disabled' : ''}>
+                ${icon('check', 15)}
+                <span>${saving ? 'Salvando...' : 'Fechar mês e registrar prestação'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'finance-entry') {
     const m = ui.modal;
+    const isEditing = Boolean(m.editingId);
     const isIncome = m.txType === 'entrada';
     const items = isIncome
       ? appState.financeSources || DEFAULT_INCOME_SOURCES
       : appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
     const chipSelectedClass = isIncome ? 'is-selected-in' : 'is-selected-out';
+    const chosenCostCenter = COST_CENTER_OPTIONS.includes(m.centroCusto)
+      ? m.centroCusto
+      : DEFAULT_COST_CENTER;
     const submitLabel = m.saving
       ? 'Salvando...'
-      : isIncome
-        ? 'Salvar Entrada'
-        : 'Salvar Saída';
+      : isEditing
+        ? 'Salvar alterações'
+        : isIncome
+          ? 'Salvar Entrada'
+          : 'Salvar Saída';
 
     modalRoot.innerHTML = `
       <div class="modal-backdrop" data-action="close-modal-backdrop">
         <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-fin-entry">
           <div class="modal-head">
-            <h2 class="modal-title" id="modal-title-fin-entry">${isIncome ? 'Nova Entrada' : 'Nova Saída'}</h2>
+            <h2 class="modal-title" id="modal-title-fin-entry">${isEditing ? (isIncome ? 'Editar Entrada' : 'Editar Saída') : isIncome ? 'Nova Entrada' : 'Nova Saída'}</h2>
             <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
           </div>
           <form id="form-finance-guided" class="stack-md" novalidate>
@@ -4962,6 +5187,16 @@ function renderModal() {
               }
             </div>
 
+            <div class="field">
+              <label class="label" for="guided-cost-center">Centro de Custo (verba carimbada)</label>
+              <select class="select" id="guided-cost-center" name="centroCusto">
+                ${COST_CENTER_OPTIONS.map(
+                  (cc) =>
+                    `<option value="${escapeHtml(cc)}" ${chosenCostCenter === cc ? 'selected' : ''}>${escapeHtml(cc)}</option>`
+                ).join('')}
+              </select>
+            </div>
+
             ${
               isIncome
                 ? `<div class="field">
@@ -4986,6 +5221,19 @@ function renderModal() {
             <div class="field">
               <label class="label" for="guided-date">${isIncome ? '4. Data' : '3. Data'}</label>
               <input class="input" id="guided-date" name="date" type="date" value="${escapeHtml(m.date || todayIso())}" />
+            </div>
+
+            <div class="field">
+              <label class="label" for="guided-receipt-url">Link do comprovante (opcional)</label>
+              <input
+                class="input"
+                id="guided-receipt-url"
+                name="comprovanteUrl"
+                type="url"
+                placeholder="https://drive.google.com/..."
+                value="${escapeHtml(m.comprovanteUrl || '')}"
+              />
+              <span class="field-hint">Cole um link externo (ex.: Google Drive) para preservar o espaço do Storage.</span>
             </div>
 
             <div class="field">
@@ -5484,26 +5732,32 @@ function renderModal() {
               ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
                 ? (() => {
                     const cellCheckins = (appState.cellCheckins || [])
-                      .filter((ck) => ck.celulaId === cell.id)
-                      .sort((a, b) => String(b.dataEncontro || '').localeCompare(String(a.dataEncontro || '')));
+                      .filter((ck) => (ck.celula_id || ck.celulaId) === cell.id)
+                      .sort((a, b) =>
+                        String(b.data_encontro || b.dataEncontro || '').localeCompare(
+                          String(a.data_encontro || a.dataEncontro || '')
+                        )
+                      );
                     if (!cellCheckins.length) return '';
                     return `<div class="stack-sm" style="padding-top:8px; border-top:1px solid var(--border-hairline);">
                       <span class="filter-popover-label">Check-ins semanais recentes</span>
                       <div class="item-list">
                         ${cellCheckins
                           .slice(0, 5)
-                          .map(
-                            (ck) => `
+                          .map((ck) => {
+                            const ckDate = ck.data_encontro || ck.dataEncontro || '';
+                            const ckPrayer = ck.pedido_oracao || ck.pedidoOracao || '';
+                            return `
                           <div class="item-row" style="padding:8px 0; gap:2px;">
                             <div class="row-between" style="font-size:13px;">
-                              <strong class="mono" style="font-size:12px;">${escapeHtml(formatDateBR(ck.dataEncontro))}</strong>
+                              <strong class="mono" style="font-size:12px;">${escapeHtml(formatDateBR(ckDate))}</strong>
                               <span class="cell-count-chip">${escapeHtml(ck.presentes)} pres. · ${escapeHtml(ck.visitantes)} vis.</span>
                             </div>
                             ${ck.oferta !== null && ck.oferta !== undefined && ck.oferta !== '' ? `<span style="font-size:12px; color:var(--text-secondary);">Oferta: ${escapeHtml(formatBRL(Number(ck.oferta) || 0))}</span>` : ''}
-                            ${ck.pedidoOracao ? `<span style="font-size:12px; color:var(--text-muted);">Oração: ${escapeHtml(ck.pedidoOracao)}</span>` : ''}
+                            ${ckPrayer ? `<span style="font-size:12px; color:var(--text-muted);">Oração: ${escapeHtml(ckPrayer)}</span>` : ''}
                           </div>
-                        `
-                          )
+                        `;
+                          })
                           .join('')}
                       </div>
                     </div>`;
@@ -7532,6 +7786,71 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'filter-finance-cost-center') {
+    const val = String(target.dataset.value || 'todos');
+    ui.financeCostCenterFilter = COST_CENTER_OPTIONS.includes(val) ? val : 'todos';
+    renderApp();
+    return;
+  }
+
+  if (action === 'open-finance-closing') {
+    if (!canViewFinanceClosing()) {
+      showToast('Apenas Financeiro, Pastor e Desenvolvedor podem acessar o fechamento mensal.', 'error');
+      return;
+    }
+    const defaultMonth =
+      ui.financePeriod && /^\d{4}-\d{2}$/.test(ui.financePeriod)
+        ? ui.financePeriod
+        : todayIso().slice(0, 7);
+    ui.modal = { type: 'finance-closing', monthRef: defaultMonth, saving: false };
+    renderModal();
+    return;
+  }
+
+  if (action === 'print-finance-closing' && ui.modal?.type === 'finance-closing') {
+    document.body.classList.add('printing-finance-closing');
+    const cleanup = () => {
+      document.body.classList.remove('printing-finance-closing');
+      window.removeEventListener('afterprint', cleanup);
+    };
+    window.addEventListener('afterprint', cleanup);
+    window.print();
+    setTimeout(cleanup, 1500);
+    return;
+  }
+
+  if (action === 'confirm-finance-closing' && ui.modal?.type === 'finance-closing') {
+    if (!canViewFinanceClosing()) {
+      showToast('Permissão insuficiente para fechar o mês.', 'error');
+      return;
+    }
+    const monthRef = /^\d{4}-\d{2}$/.test(String(ui.modal.monthRef || ''))
+      ? ui.modal.monthRef
+      : todayIso().slice(0, 7);
+    const snapshot = computeMonthlyClosingSnapshot(appState.financeTransactions || [], monthRef);
+    ui.modal.saving = true;
+    renderModal();
+    const res = await upsertFechamentoFinanceiro({
+      ...snapshot,
+      fechado_por: ui.authUser?.id || null,
+    });
+    if (!res?.ok || !res.row) {
+      ui.modal.saving = false;
+      renderModal();
+      showToast(res?.error || 'Não foi possível registrar o fechamento no Supabase.', 'error');
+      return;
+    }
+    const others = (appState.financeClosings || []).filter(
+      (c) => String(c.mes_referencia || '').slice(0, 7) !== monthRef
+    );
+    persist({ ...appState, financeClosings: [res.row, ...others] });
+    ui.modal.saving = false;
+    renderModal();
+    showToast(`Prestação de contas de ${formatMonthYearLabel(monthRef)} registrada.`, 'success');
+    renderApp();
+    return;
+  }
+
   if (action === 'open-finance-entry') {
     const txType = target.dataset.txType === 'saida' ? 'saida' : 'entrada';
     const items =
@@ -7541,6 +7860,7 @@ async function handleClick(event) {
     pendingModalReceiptFile = null;
     ui.modal = {
       type: 'finance-entry',
+      editingId: '',
       txType,
       amountText: '',
       category: items[0] || '',
@@ -7548,9 +7868,55 @@ async function handleClick(event) {
       customName: '',
       paymentMethod: '',
       costType: 'flexivel',
+      centroCusto:
+        ui.financeCostCenterFilter !== 'todos' &&
+        COST_CENTER_OPTIONS.includes(ui.financeCostCenterFilter)
+          ? ui.financeCostCenterFilter
+          : DEFAULT_COST_CENTER,
+      comprovanteUrl: '',
       date: todayIso(),
       description: '',
       receiptName: '',
+      saving: false,
+    };
+    renderModal();
+    setTimeout(() => document.getElementById('guided-amount')?.focus(), 40);
+    return;
+  }
+
+  if (action === 'edit-finance-entry') {
+    const txId = String(target.dataset.id || '').trim();
+    const tx = (appState.financeTransactions || []).find((t) => t.id === txId);
+    if (!tx) {
+      showToast('Lançamento não encontrado.', 'error');
+      return;
+    }
+    const txType = tx.type === 'saida' ? 'saida' : 'entrada';
+    const items =
+      txType === 'entrada'
+        ? appState.financeSources || DEFAULT_INCOME_SOURCES
+        : appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
+    const isKnownCat = items.includes(tx.category);
+    const amountNum = Number(tx.amount || 0);
+    const amountText = amountNum
+      ? amountNum.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : '';
+    pendingModalReceiptFile = null;
+    ui.modal = {
+      type: 'finance-entry',
+      editingId: tx.id,
+      txType,
+      amountText,
+      category: isKnownCat ? tx.category : items[0] || '',
+      customMode: Boolean(tx.category && !isKnownCat),
+      customName: !isKnownCat ? tx.category || '' : '',
+      paymentMethod: tx.paymentMethod || '',
+      costType: tx.costType === 'fixo' ? 'fixo' : 'flexivel',
+      centroCusto: getTxCostCenter(tx),
+      comprovanteUrl: String(tx.comprovanteUrl || tx.comprovante_url || '').trim(),
+      date: String(tx.date || todayIso()).slice(0, 10),
+      description: tx.description || '',
+      receiptName: tx.receipt?.fileName || '',
       saving: false,
     };
     renderModal();
@@ -7845,6 +8211,26 @@ async function handleChange(event) {
   if (el.id === 'finance-period-select') {
     ui.financePeriod = el.value || 'todos';
     renderApp();
+    return;
+  }
+
+  if (el.id === 'finance-cost-center-filter') {
+    const val = String(el.value || 'todos');
+    ui.financeCostCenterFilter = COST_CENTER_OPTIONS.includes(val) ? val : 'todos';
+    renderApp();
+    return;
+  }
+
+  if (el.id === 'guided-cost-center' && ui.modal?.type === 'finance-entry') {
+    ui.modal.centroCusto = COST_CENTER_OPTIONS.includes(el.value) ? el.value : DEFAULT_COST_CENTER;
+    return;
+  }
+
+  if (el.id === 'closing-month-input' && ui.modal?.type === 'finance-closing') {
+    if (/^\d{4}-\d{2}$/.test(el.value)) {
+      ui.modal.monthRef = el.value;
+      renderModal();
+    }
     return;
   }
 
@@ -8253,6 +8639,10 @@ function handleInput(event) {
     }
     if (el.id === 'guided-desc') {
       ui.modal.description = el.value;
+      return;
+    }
+    if (el.id === 'guided-receipt-url') {
+      ui.modal.comprovanteUrl = el.value;
     }
   }
 }
@@ -8535,13 +8925,13 @@ async function submitCellCheckin(form, triggerBtn = null) {
   }
 
   const payload = {
-    celulaId,
-    dataEncontro: rawDate,
+    celula_id: celulaId,
+    data_encontro: rawDate,
     presentes: Math.max(0, Math.round(Number(rawPresent) || 0)),
     visitantes: Math.max(0, Math.round(Number(rawVisitors) || 0)),
     oferta: rawOffering === '' || Number.isNaN(Number(rawOffering)) ? null : Math.max(0, Number(rawOffering)),
-    pedidoOracao: pedidoOracao || null,
-    registradoPor: sanitizeUuidOrNull(ui.authUser?.id),
+    pedido_oracao: pedidoOracao || null,
+    registrado_por: sanitizeUuidOrNull(ui.authUser?.id),
   };
 
   const btn =
@@ -8847,12 +9237,25 @@ async function handleSubmit(event) {
 
     const date = String(m.date || todayIso());
     const description = String(m.description || '').trim() || category;
-    const txId = generateId('fin');
+    const isEditing = Boolean(m.editingId);
+    const existingTx = isEditing
+      ? (appState.financeTransactions || []).find((t) => t.id === m.editingId)
+      : null;
+    const txId = isEditing ? m.editingId : generateId('fin');
+    const centroCusto = COST_CENTER_OPTIONS.includes(m.centroCusto)
+      ? m.centroCusto
+      : DEFAULT_COST_CENTER;
+    const comprovanteUrl = String(m.comprovanteUrl || '').trim();
+    if (comprovanteUrl && !isSafeExternalUrl(comprovanteUrl)) {
+      showToast('Informe um link de comprovante válido iniciando com https:// ou http://', 'error');
+      document.getElementById('guided-receipt-url')?.focus();
+      return;
+    }
 
     m.saving = true;
     renderModal();
 
-    let receipt = null;
+    let receipt = existingTx?.receipt || null;
     if (pendingModalReceiptFile) {
       const result = await normalizeReceiptToPdfBlob(pendingModalReceiptFile, {
         description,
@@ -8889,15 +9292,24 @@ async function handleSubmit(event) {
       category,
       paymentMethod: isIncome ? m.paymentMethod : '',
       costType: isIncome ? null : m.costType === 'fixo' ? 'fixo' : 'flexivel',
+      centroCusto,
+      centro_custo: centroCusto,
+      comprovanteUrl,
+      comprovante_url: comprovanteUrl || null,
       description,
       amount,
       receipt,
     };
 
-    persist({ ...appState, financeTransactions: [tx, ...appState.financeTransactions] });
+    const nextTransactions = isEditing
+      ? (appState.financeTransactions || []).map((t) => (t.id === txId ? tx : t))
+      : [tx, ...(appState.financeTransactions || [])];
+    persist({ ...appState, financeTransactions: nextTransactions });
     if (ui.authUser) notifyRemoteResult(await upsertLancamentoFinanceiro(tx));
 
-    const confirmationMsg = `${isIncome ? 'Entrada' : 'Saída'} de ${formatBRL(amount)} salva com sucesso!`;
+    const confirmationMsg = isEditing
+      ? `Lançamento de ${formatBRL(amount)} atualizado com sucesso.`
+      : `${isIncome ? 'Entrada' : 'Saída'} de ${formatBRL(amount)} salva com sucesso!`;
     ui.lastFinanceConfirmation = confirmationMsg;
     ui.financeFilter = 'todos';
     closeModal();
@@ -9069,6 +9481,10 @@ async function handleSubmit(event) {
       date,
       category: String(data.get('category') || '').trim(),
       costType: type === 'saida' ? String(data.get('costType') || 'flexivel') : null,
+      centroCusto: DEFAULT_COST_CENTER,
+      centro_custo: DEFAULT_COST_CENTER,
+      comprovanteUrl: '',
+      comprovante_url: null,
       description,
       amount,
       receipt,

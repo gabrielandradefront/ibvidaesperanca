@@ -964,6 +964,8 @@ function mapSolicitacaoFromRemote(row) {
 
 function mapLancamentoFromRemote(row) {
   const receiptPath = row.nota_fiscal_path ?? row.comprovante_path ?? row.receipt_path ?? '';
+  const centroCusto = String(row.centro_custo ?? row.centroCusto ?? '').trim() || 'Geral (Caixa Livre)';
+  const comprovanteUrl = String(row.comprovante_url ?? row.comprovanteUrl ?? '').trim();
   return {
     id: row.id,
     type: row.tipo ?? row.type ?? 'entrada',
@@ -974,6 +976,10 @@ function mapLancamentoFromRemote(row) {
       (row.tipo ?? row.type) === 'saida'
         ? row.natureza_gasto ?? row.cost_type ?? 'flexivel'
         : null,
+    centroCusto,
+    centro_custo: centroCusto,
+    comprovanteUrl,
+    comprovante_url: comprovanteUrl || null,
     description: row.descricao ?? row.description ?? '',
     amount: Number(row.valor ?? row.amount ?? 0),
     receipt: receiptPath
@@ -985,6 +991,29 @@ function mapLancamentoFromRemote(row) {
           convertedToPdf: true,
         }
       : null,
+  };
+}
+
+function mapFechamentoFromRemote(row) {
+  if (!row) return null;
+  let resumo = row.resumo_centros_custo ?? row.resumoCentrosCusto ?? [];
+  if (typeof resumo === 'string') {
+    try {
+      resumo = JSON.parse(resumo);
+    } catch {
+      resumo = [];
+    }
+  }
+  return {
+    id: row.id ? String(row.id) : '',
+    mes_referencia: String(row.mes_referencia || '').slice(0, 7),
+    saldo_anterior: Number(row.saldo_anterior || 0),
+    total_entradas: Number(row.total_entradas || 0),
+    total_saidas: Number(row.total_saidas || 0),
+    saldo_final: Number(row.saldo_final || 0),
+    resumo_centros_custo: Array.isArray(resumo) ? resumo : [],
+    fechado_por: row.fechado_por ? String(row.fechado_por) : null,
+    fechado_em: row.fechado_em || row.updated_at || row.created_at || null,
   };
 }
 
@@ -1190,6 +1219,18 @@ export async function loadRemoteSnapshot(scope = {}) {
       mapLancamentoFromRemote
     );
     if (lancamentos) patch.financeTransactions = lancamentos;
+
+    try {
+      const { data: fechData, error: fechErr } = await client
+        .from('fechamentos_financeiros')
+        .select('*')
+        .order('mes_referencia', { ascending: false });
+      if (!fechErr && Array.isArray(fechData)) {
+        patch.financeClosings = fechData.map(mapFechamentoFromRemote).filter(Boolean);
+      }
+    } catch {
+      // Tabela opcional ainda não criada no Supabase
+    }
 
     const simulacoes = await safeQuery(
       'simulacoes_financeiras',
@@ -1513,7 +1554,7 @@ export async function upsertCelula(cell) {
 }
 
 export async function insertCelulaCheckin(checkin) {
-  const cleanCellId = sanitizeUuidOrNull(checkin?.celula_id);
+  const cleanCellId = sanitizeUuidOrNull(checkin?.celula_id ?? checkin?.celulaId);
   if (!cleanCellId) {
     return {
       ok: false,
@@ -1529,11 +1570,13 @@ export async function insertCelulaCheckin(checkin) {
         : null;
   const payload = {
     celula_id: cleanCellId,
-    data_encontro: String(checkin?.data_encontro || '').trim() || new Date().toISOString().slice(0, 10),
+    data_encontro:
+      String(checkin?.data_encontro ?? checkin?.dataEncontro ?? '').trim() ||
+      new Date().toISOString().slice(0, 10),
     presentes: Math.max(0, Number(checkin?.presentes || 0)),
     visitantes: Math.max(0, Number(checkin?.visitantes || 0)),
     oferta,
-    pedido_oracao: String(checkin?.pedido_oracao || '').trim() || null,
+    pedido_oracao: String(checkin?.pedido_oracao ?? checkin?.pedidoOracao ?? '').trim() || null,
   };
   const client = await getSupabaseClient();
   if (!client) {
@@ -1745,7 +1788,9 @@ export async function deleteCategoriaGasto(nome) {
 }
 
 export async function upsertLancamentoFinanceiro(tx) {
-  const payload = {
+  const centroCusto = String(tx.centroCusto ?? tx.centro_custo ?? '').trim() || 'Geral (Caixa Livre)';
+  const comprovanteUrl = String(tx.comprovanteUrl ?? tx.comprovante_url ?? '').trim() || null;
+  const basePayload = {
     id: tx.id,
     tipo: tx.type,
     data: tx.date,
@@ -1757,11 +1802,76 @@ export async function upsertLancamentoFinanceiro(tx) {
     nota_fiscal_path: tx.receipt?.storagePath || null,
     nota_fiscal_nome: tx.receipt?.fileName || null,
   };
+  const payload = {
+    ...basePayload,
+    centro_custo: centroCusto,
+    comprovante_url: comprovanteUrl,
+  };
   return safeWrite(
     'lancamentos_financeiros',
-    (client) => client.from('lancamentos_financeiros').upsert(payload),
-    { table: 'lancamentos_financeiros', action: 'upsert', payload, key: payload.id }
+    async (client) => {
+      const res = await client.from('lancamentos_financeiros').upsert(payload);
+      if (
+        res.error &&
+        /centro_custo|comprovante_url/i.test(String(res.error.message || ''))
+      ) {
+        return client.from('lancamentos_financeiros').upsert(basePayload);
+      }
+      return res;
+    },
+    { table: 'lancamentos_financeiros', action: 'upsert', payload: basePayload, key: payload.id }
   );
+}
+
+export async function upsertFechamentoFinanceiro(snapshot) {
+  const mesReferencia = String(snapshot?.mes_referencia || '').trim().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(mesReferencia)) {
+    return { ok: false, error: 'Mês de referência inválido (use YYYY-MM).' };
+  }
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase. Tente novamente.' };
+  }
+  const payload = {
+    mes_referencia: mesReferencia,
+    saldo_anterior: Number(snapshot?.saldo_anterior || 0),
+    total_entradas: Number(snapshot?.total_entradas || 0),
+    total_saidas: Number(snapshot?.total_saidas || 0),
+    saldo_final: Number(snapshot?.saldo_final || 0),
+    resumo_centros_custo: Array.isArray(snapshot?.resumo_centros_custo)
+      ? snapshot.resumo_centros_custo
+      : [],
+    fechado_por: sanitizeUuidOrNull(snapshot?.fechado_por),
+    fechado_em: new Date().toISOString(),
+  };
+  try {
+    const { data, error } = await client
+      .from('fechamentos_financeiros')
+      .upsert(payload, { onConflict: 'mes_referencia' })
+      .select();
+    if (error) {
+      const offline = isNetworkError(error.message);
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: error.message };
+      return { ok: false, offline, error: error.message };
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      const msg = 'Nenhum fechamento foi gravado no Supabase (verifique permissões RLS).';
+      lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: msg };
+      return { ok: false, offline: false, error: msg };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: '',
+      lastSyncAt: new Date().toISOString(),
+    };
+    return { ok: true, row: mapFechamentoFromRemote(data[0]) };
+  } catch (err) {
+    const msg = err?.message || 'Erro ao registrar fechamento mensal.';
+    const offline = isNetworkError(msg);
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, error: msg };
+  }
 }
 
 export async function deleteLancamentoFinanceiro(id) {
