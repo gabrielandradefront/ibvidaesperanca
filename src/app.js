@@ -16,6 +16,8 @@ import {
   IBVE_MINISTRY_HIGHLIGHTS,
   WEEKDAY_OPTIONS,
   EVENT_BADGE_OPTIONS,
+  MEMBER_STAGE_OPTIONS,
+  MEMBER_ENTRY_TYPE_OPTIONS,
   normalizeRoleId,
   getRoleLevel,
   getAllowedRolesForBase,
@@ -53,6 +55,7 @@ import {
   deletePerfilAcesso,
   upsertCelula,
   deleteCelula,
+  insertCelulaCheckin,
   upsertEvento,
   deleteEvento,
   upsertInspireAula,
@@ -889,6 +892,7 @@ async function syncFromSupabase(silent = false) {
     persist({
       ...appState,
       cells: cleanedCells,
+      ...(res.patch.cellCheckins ? { cellCheckins: res.patch.cellCheckins } : {}),
       ...(res.patch.activities ? { activities: res.patch.activities } : {}),
       ...(res.patch.financeSources ? { financeSources: res.patch.financeSources } : {}),
       ...(res.patch.expenseCategories ? { expenseCategories: res.patch.expenseCategories } : {}),
@@ -1124,10 +1128,14 @@ function renderCellCard(cell, options = {}) {
     showAlerts = false,
     showWhatsApp = true,
     showManage = false,
+    showCheckin = false,
   } = options;
   const summary = getCellSummary(cell);
   const sectorStripe = cellSectorClass(cell.sector);
   const dotClass = cellSectorDotClass(cell.sector);
+  const canCheckin =
+    showCheckin && Boolean(ui.authUser) && getRoleLevel(ui.role) >= getRoleLevel('lider');
+  const leaderInTraining = String(cell.leaderInTraining || '').trim();
 
   const alertIndicator = showAlerts
     ? summary.hasDrop
@@ -1158,6 +1166,11 @@ function renderCellCard(cell, options = {}) {
             <span aria-hidden="true">·</span>
             <span>${escapeHtml(cell.schedule)}</span>
           </div>
+          ${
+            leaderInTraining
+              ? `<span class="leader-training-badge">${icon('users', 11)} Treinamento: ${escapeHtml(leaderInTraining)}</span>`
+              : ''
+          }
         </div>
         <div class="cell-compact-right">
           ${alertIndicator}
@@ -1167,6 +1180,16 @@ function renderCellCard(cell, options = {}) {
           </span>
         </div>
       </div>
+      ${
+        canCheckin
+          ? `<div class="cell-card-actions">
+              <button type="button" class="btn btn-outline btn-sm" data-action="open-cell-checkin" data-id="${escapeHtml(cell.id)}">
+                ${icon('clipboard', 14)}
+                <span>Registrar check-in</span>
+              </button>
+            </div>`
+          : ''
+      }
     </article>
   `;
 }
@@ -1489,6 +1512,11 @@ function getUnifiedMembershipRecords() {
       sector: sectorVal || linkedCell?.sector || '',
       cellId: cellIdVal || '',
       isActive: perm.ativo !== false,
+      estagioMembro: String(perm.estagio_membro || '').trim(),
+      dataNascimento: String(perm.data_nascimento || '').trim(),
+      dataBatismo: String(perm.data_batismo || '').trim(),
+      tipoEntrada: String(perm.tipo_entrada || '').trim(),
+      observacoesPastorais: String(perm.observacoes_pastorais || '').trim(),
       linkedCell,
     });
   }
@@ -1508,6 +1536,11 @@ function getUnifiedMembershipRecords() {
         profileId: staffInfo.perm?.id ? String(staffInfo.perm.id) : '',
         profileEmail: String(staffInfo.perm?.email || '').trim().toLowerCase(),
         isActive: staffInfo.isActive,
+        estagioMembro: staffInfo.estagioMembro,
+        dataNascimento: staffInfo.dataNascimento,
+        dataBatismo: staffInfo.dataBatismo,
+        tipoEntrada: staffInfo.tipoEntrada,
+        observacoesPastorais: staffInfo.observacoesPastorais,
       };
     }
     return req;
@@ -1516,7 +1549,20 @@ function getUnifiedMembershipRecords() {
   const derivedMembers = [];
   for (const [emailKey, info] of roleByEmail.entries()) {
     if (seenEmails.has(emailKey)) continue;
-    const { perm, roleId, roleLabel, sector, cellId, isActive, linkedCell } = info;
+    const {
+      perm,
+      roleId,
+      roleLabel,
+      sector,
+      cellId,
+      isActive,
+      estagioMembro,
+      dataNascimento,
+      dataBatismo,
+      tipoEntrada,
+      observacoesPastorais,
+      linkedCell,
+    } = info;
     const fullName =
       String(perm.nome || '').trim() ||
       (roleId === 'lider' && linkedCell?.leaderName ? linkedCell.leaderName : '') ||
@@ -1526,6 +1572,11 @@ function getUnifiedMembershipRecords() {
       profileId: perm.id ? String(perm.id) : '',
       profileEmail: String(perm.email || '').trim().toLowerCase(),
       isActive,
+      estagioMembro,
+      dataNascimento,
+      dataBatismo,
+      tipoEntrada,
+      observacoesPastorais,
       fullName,
       phone: linkedCell?.leaderPhone || '',
       email: perm.email,
@@ -1908,6 +1959,11 @@ function renderMembershipQueue(canDecide = true) {
                       ${
                         req.roleLabel
                           ? `<span class="member-role-badge">${escapeHtml(req.roleLabel)}</span>`
+                          : ''
+                      }
+                      ${
+                        req.estagioMembro
+                          ? `<span class="member-stage-chip">${escapeHtml(req.estagioMembro)}</span>`
                           : ''
                       }
                     </div>
@@ -3477,7 +3533,7 @@ function renderLider() {
 
     ${renderCellGuideCard()}
 
-    ${renderCellCard(currentCell, { showAlerts: true, showActions: false })}
+    ${renderCellCard(currentCell, { showAlerts: true, showActions: false, showCheckin: true })}
 
     <details class="collapsible" open>
       <summary>
@@ -4211,7 +4267,7 @@ function renderAdminConfig() {
           </button>
         </div>
         <div class="grid-2">
-          ${appState.cells.map((c) => renderCellCard(c, { showAlerts: true, showWhatsApp: false, showManage: true })).join('')}
+          ${appState.cells.map((c) => renderCellCard(c, { showAlerts: true, showWhatsApp: false, showManage: true, showCheckin: true })).join('')}
         </div>
       </div>
     </details>
@@ -4517,7 +4573,7 @@ function renderLeadershipManagement() {
       </summary>
       <div class="collapsible-body stack-md" style="padding-top:14px;">
         <div class="grid-2">
-          ${appState.cells.map((c) => renderCellCard(c, { showAlerts: true, showWhatsApp: true, showManage: true })).join('')}
+          ${appState.cells.map((c) => renderCellCard(c, { showAlerts: true, showWhatsApp: true, showManage: true, showCheckin: true })).join('')}
         </div>
       </div>
     </details>
@@ -5337,9 +5393,13 @@ function renderModal() {
                 ${leaderSuggestions.map((name) => `<option value="${escapeHtml(name)}"></option>`).join('')}
               </datalist>
             </div>
-            <div class="field field-full">
+            <div class="field">
               <label class="label" for="cell-phone">WhatsApp do líder (com DDD)</label>
               <input class="input mono" id="cell-phone" name="leaderPhone" required value="${escapeHtml(existing?.leaderPhone || '')}" placeholder="5511999999999" />
+            </div>
+            <div class="field">
+              <label class="label" for="cell-leader-training">Líder em treinamento (opcional)</label>
+              <input class="input" id="cell-leader-training" name="leaderInTraining" value="${escapeHtml(existing?.leaderInTraining || '')}" placeholder="Nome de quem está em formação" />
             </div>
             <div class="field-full row-wrap" style="justify-content:flex-end;">
               <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
@@ -5382,6 +5442,11 @@ function renderModal() {
               <div class="row-wrap" style="gap:6px; align-items:center;">${icon('mapPin', 14)}<span>${escapeHtml(cell.neighborhood)} · ${escapeHtml(cell.address)}</span></div>
               <div class="row-wrap" style="gap:6px; align-items:center;">${icon('clock', 14)}<span>${escapeHtml(cell.schedule)}</span></div>
               <div>Líder: <strong style="color:var(--text-primary); font-weight:600;">${escapeHtml(cell.leaderName)}</strong></div>
+              ${
+                cell.leaderInTraining
+                  ? `<div>Líder em treinamento: <strong style="color:var(--text-primary); font-weight:600;">${escapeHtml(cell.leaderInTraining)}</strong></div>`
+                  : ''
+              }
             </div>
 
             ${showAlertsHere ? renderAlertsBlock(summary.alerts) : ''}
@@ -5416,6 +5481,37 @@ function renderModal() {
             }
 
             ${
+              ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
+                ? (() => {
+                    const cellCheckins = (appState.cellCheckins || [])
+                      .filter((ck) => ck.celulaId === cell.id)
+                      .sort((a, b) => String(b.dataEncontro || '').localeCompare(String(a.dataEncontro || '')));
+                    if (!cellCheckins.length) return '';
+                    return `<div class="stack-sm" style="padding-top:8px; border-top:1px solid var(--border-hairline);">
+                      <span class="filter-popover-label">Check-ins semanais recentes</span>
+                      <div class="item-list">
+                        ${cellCheckins
+                          .slice(0, 5)
+                          .map(
+                            (ck) => `
+                          <div class="item-row" style="padding:8px 0; gap:2px;">
+                            <div class="row-between" style="font-size:13px;">
+                              <strong class="mono" style="font-size:12px;">${escapeHtml(formatDateBR(ck.dataEncontro))}</strong>
+                              <span class="cell-count-chip">${escapeHtml(ck.presentes)} pres. · ${escapeHtml(ck.visitantes)} vis.</span>
+                            </div>
+                            ${ck.oferta !== null && ck.oferta !== undefined && ck.oferta !== '' ? `<span style="font-size:12px; color:var(--text-secondary);">Oferta: ${escapeHtml(formatBRL(Number(ck.oferta) || 0))}</span>` : ''}
+                            ${ck.pedidoOracao ? `<span style="font-size:12px; color:var(--text-muted);">Oração: ${escapeHtml(ck.pedidoOracao)}</span>` : ''}
+                          </div>
+                        `
+                          )
+                          .join('')}
+                      </div>
+                    </div>`;
+                  })()
+                : ''
+            }
+
+            ${
               meetings.length > 0 && ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
                 ? `<div class="stack-sm" style="padding-top:8px; border-top:1px solid var(--border-hairline);">
                     <span class="filter-popover-label">Histórico recente</span>
@@ -5440,6 +5536,14 @@ function renderModal() {
             }
 
             <div class="row-wrap" style="gap:8px; padding-top:4px;">
+              ${
+                ui.authUser && getRoleLevel(ui.role) >= getRoleLevel('lider')
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-action="open-cell-checkin" data-id="${escapeHtml(cell.id)}">
+                      ${icon('clipboard', 14)}
+                      <span>Registrar check-in</span>
+                    </button>`
+                  : ''
+              }
               ${
                 ui.modal.showWhatsApp !== false
                   ? `<a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-green btn-sm">
@@ -5569,6 +5673,69 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'cell-checkin') {
+    if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+      closeModal();
+      return;
+    }
+    const cell =
+      getScopedCells().find((c) => c.id === ui.modal.cellId) ||
+      (canManageLeadership() ? appState.cells.find((c) => c.id === ui.modal.cellId) : null);
+    if (!cell) {
+      closeModal();
+      return;
+    }
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-cell-checkin">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-cell-checkin">Registrar check-in</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-cell-checkin" class="stack-md" novalidate>
+            <input type="hidden" name="celulaId" value="${escapeHtml(String(cell.id || ''))}" />
+            <div class="summary-meta-box" style="padding:10px 12px; border:1px solid var(--border-hairline); border-radius:var(--radius-control); background:var(--bg-subtle);">
+              <strong style="display:block; font-size:14px; color:var(--text-primary);">${escapeHtml(cell.name)}</strong>
+              <span style="font-size:12px; color:var(--text-muted);">Setor ${escapeHtml(cell.sector)} · ${escapeHtml(cell.neighborhood)}</span>
+            </div>
+
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="checkin-date">Data do encontro</label>
+                <input class="input" id="checkin-date" name="data_encontro" type="date" required value="${escapeHtml(todayIso())}" />
+              </div>
+              <div class="field">
+                <label class="label" for="checkin-present">Presentes</label>
+                <input class="input tabular" id="checkin-present" name="presentes" type="number" min="0" required placeholder="0" />
+              </div>
+              <div class="field">
+                <label class="label" for="checkin-visitors">Visitantes</label>
+                <input class="input tabular" id="checkin-visitors" name="visitantes" type="number" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label class="label" for="checkin-offering">Oferta (opcional)</label>
+                <input class="input tabular" id="checkin-offering" name="oferta" type="number" min="0" step="0.01" placeholder="0,00" />
+              </div>
+              <div class="field field-full">
+                <label class="label" for="checkin-prayer">Pedido de oração (opcional)</label>
+                <textarea class="textarea" id="checkin-prayer" name="pedido_oracao" rows="2" placeholder="Registre brevemente pedidos de oração da célula"></textarea>
+              </div>
+            </div>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="button" class="btn btn-primary" data-action="confirm-cell-checkin">
+                ${icon('check', 15)}
+                <span>Salvar check-in</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'edit-member') {
     if (!canManageLeadership()) {
       closeModal();
@@ -5586,9 +5753,24 @@ function renderModal() {
     }
     const memberName = ui.modal.nome !== undefined ? ui.modal.nome : String(targetProfile.nome || '').trim();
     const chosenRole = normalizeRoleId(ui.modal.roleBase || targetProfile.role_base || targetProfile.baseRole || 'membro');
+    const chosenStage = ui.modal.estagioMembro !== undefined
+      ? ui.modal.estagioMembro
+      : String(targetProfile.estagio_membro || '').trim();
     const chosenSector = SECTORS.includes(ui.modal.sector) ? ui.modal.sector : '';
     const chosenCellId = ui.modal.cellId ? String(ui.modal.cellId) : '';
     const isActive = ui.modal.ativo !== false;
+    const birthDate = ui.modal.dataNascimento !== undefined
+      ? ui.modal.dataNascimento
+      : String(targetProfile.data_nascimento || '').trim();
+    const baptismDate = ui.modal.dataBatismo !== undefined
+      ? ui.modal.dataBatismo
+      : String(targetProfile.data_batismo || '').trim();
+    const entryType = ui.modal.tipoEntrada !== undefined
+      ? ui.modal.tipoEntrada
+      : String(targetProfile.tipo_entrada || '').trim();
+    const pastoralNotes = ui.modal.observacoesPastorais !== undefined
+      ? ui.modal.observacoesPastorais
+      : String(targetProfile.observacoes_pastorais || '').trim();
     const needsSector = chosenRole === 'supervisor' || chosenRole === 'lider';
     const needsCell = chosenRole === 'lider';
     const roleOptions = [
@@ -5616,16 +5798,28 @@ function renderModal() {
               <span class="field-hint">${escapeHtml(targetProfile.email)}</span>
             </div>
 
-            <div class="field">
-              <label class="label" for="edit-member-role">Cargo</label>
-              <select class="select" id="edit-member-role" name="roleBase" required>
-                ${roleOptions
-                  .map(
-                    (opt) =>
-                      `<option value="${escapeHtml(opt.id)}" ${chosenRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
-                  )
-                  .join('')}
-              </select>
+            <div class="form-grid form-grid-2">
+              <div class="field">
+                <label class="label" for="edit-member-role">Cargo</label>
+                <select class="select" id="edit-member-role" name="roleBase" required>
+                  ${roleOptions
+                    .map(
+                      (opt) =>
+                        `<option value="${escapeHtml(opt.id)}" ${chosenRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                    )
+                    .join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label class="label" for="edit-member-stage">Estágio do membro</label>
+                <select class="select" id="edit-member-stage" name="estagio_membro">
+                  <option value="">Não informado</option>
+                  ${MEMBER_STAGE_OPTIONS.map(
+                    (stage) =>
+                      `<option value="${escapeHtml(stage)}" ${chosenStage === stage ? 'selected' : ''}>${escapeHtml(stage)}</option>`
+                  ).join('')}
+                </select>
+              </div>
             </div>
 
             <div class="field" id="edit-member-sector-wrap" style="${needsSector ? '' : 'display:none;'}">
@@ -5662,6 +5856,34 @@ function renderModal() {
               >
                 <span class="switch-thumb"></span>
               </button>
+            </div>
+
+            <div class="stack-sm" style="padding-top:8px; border-top:1px solid var(--border-hairline);">
+              <span class="filter-popover-label">Dados opcionais (não obrigatórios)</span>
+              <div class="form-grid form-grid-2">
+                <div class="field">
+                  <label class="label" for="edit-member-birth">Data de nascimento</label>
+                  <input class="input" id="edit-member-birth" name="data_nascimento" type="date" value="${escapeHtml(birthDate)}" />
+                </div>
+                <div class="field">
+                  <label class="label" for="edit-member-baptism">Data de batismo</label>
+                  <input class="input" id="edit-member-baptism" name="data_batismo" type="date" value="${escapeHtml(baptismDate)}" />
+                </div>
+                <div class="field field-full">
+                  <label class="label" for="edit-member-entry-type">Tipo de entrada</label>
+                  <select class="select" id="edit-member-entry-type" name="tipo_entrada">
+                    <option value="">Não informado</option>
+                    ${MEMBER_ENTRY_TYPE_OPTIONS.map(
+                      (opt) =>
+                        `<option value="${escapeHtml(opt)}" ${entryType === opt ? 'selected' : ''}>${escapeHtml(opt)}</option>`
+                    ).join('')}
+                  </select>
+                </div>
+                <div class="field field-full">
+                  <label class="label" for="edit-member-notes">Observações pastorais</label>
+                  <textarea class="textarea" id="edit-member-notes" name="observacoes_pastorais" rows="2" placeholder="Anotações pastorais confidenciais">${escapeHtml(pastoralNotes)}</textarea>
+                </div>
+              </div>
             </div>
 
             <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
@@ -6482,6 +6704,32 @@ async function handleClick(event) {
     return;
   }
 
+  if (action === 'open-cell-checkin') {
+    if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+      showToast('Apenas líderes e liderança podem registrar check-in da célula.', 'error');
+      return;
+    }
+    const cellId = String(target.dataset.id || '').trim();
+    const cell =
+      getScopedCells().find((c) => c.id === cellId) ||
+      (canManageLeadership() ? appState.cells.find((c) => c.id === cellId) : null);
+    if (!cell) {
+      showToast('Célula não encontrada para check-in.', 'error');
+      return;
+    }
+    ui.modal = { type: 'cell-checkin', cellId: cell.id };
+    renderModal();
+    return;
+  }
+
+  if (action === 'confirm-cell-checkin') {
+    const form = document.getElementById('form-cell-checkin');
+    if (form instanceof HTMLFormElement) {
+      await submitCellCheckin(form, target);
+    }
+    return;
+  }
+
   if (action === 'open-edit-member') {
     if (!canManageLeadership()) {
       showToast('Apenas Pastores e Desenvolvedores podem editar membros.', 'error');
@@ -6507,17 +6755,21 @@ async function handleClick(event) {
       email: String(targetProfile.email || '').trim().toLowerCase(),
       nome: String(targetProfile.nome || '').trim(),
       roleBase,
+      estagioMembro: String(targetProfile.estagio_membro || '').trim(),
       sector: SECTORS.includes(rawSector) ? rawSector : '',
       cellId: rawCellId ? String(rawCellId) : '',
       ativo: targetProfile.ativo !== false,
+      dataNascimento: String(targetProfile.data_nascimento || '').trim(),
+      dataBatismo: String(targetProfile.data_batismo || '').trim(),
+      tipoEntrada: String(targetProfile.tipo_entrada || '').trim(),
+      observacoesPastorais: String(targetProfile.observacoes_pastorais || '').trim(),
     };
     renderModal();
     return;
   }
 
   if (action === 'toggle-edit-member-active' && ui.modal?.type === 'edit-member') {
-    const nameInput = document.getElementById('edit-member-name');
-    if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+    syncEditMemberDraftFromDom();
     ui.modal.ativo = ui.modal.ativo === false;
     renderModal();
     return;
@@ -7537,8 +7789,7 @@ async function handleChange(event) {
   }
 
   if (el.id === 'edit-member-role' && ui.modal?.type === 'edit-member') {
-    const nameInput = document.getElementById('edit-member-name');
-    if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+    syncEditMemberDraftFromDom();
     const chosenRole = normalizeRoleId(el.value || 'membro');
     ui.modal.roleBase = chosenRole;
     if (chosenRole !== 'supervisor' && chosenRole !== 'lider') {
@@ -7551,9 +7802,28 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'edit-member-stage' && ui.modal?.type === 'edit-member') {
+    ui.modal.estagioMembro = String(el.value || '').trim();
+    return;
+  }
+
+  if (el.id === 'edit-member-birth' && ui.modal?.type === 'edit-member') {
+    ui.modal.dataNascimento = String(el.value || '').trim();
+    return;
+  }
+
+  if (el.id === 'edit-member-baptism' && ui.modal?.type === 'edit-member') {
+    ui.modal.dataBatismo = String(el.value || '').trim();
+    return;
+  }
+
+  if (el.id === 'edit-member-entry-type' && ui.modal?.type === 'edit-member') {
+    ui.modal.tipoEntrada = String(el.value || '').trim();
+    return;
+  }
+
   if (el.id === 'edit-member-sector' && ui.modal?.type === 'edit-member') {
-    const nameInput = document.getElementById('edit-member-name');
-    if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+    syncEditMemberDraftFromDom();
     const chosenSector = String(el.value || '').trim();
     ui.modal.sector = SECTORS.includes(chosenSector) ? chosenSector : '';
     ui.modal.cellId = '';
@@ -7916,9 +8186,23 @@ async function handleChange(event) {
 
 function handleInput(event) {
   const el = event.target;
-  if (el.id === 'edit-member-name' && ui.modal?.type === 'edit-member') {
-    ui.modal.nome = el.value;
-    return;
+  if (ui.modal?.type === 'edit-member') {
+    if (el.id === 'edit-member-name') {
+      ui.modal.nome = el.value;
+      return;
+    }
+    if (el.id === 'edit-member-notes') {
+      ui.modal.observacoesPastorais = el.value;
+      return;
+    }
+    if (el.id === 'edit-member-birth') {
+      ui.modal.dataNascimento = el.value;
+      return;
+    }
+    if (el.id === 'edit-member-baptism') {
+      ui.modal.dataBatismo = el.value;
+      return;
+    }
   }
   if (el.id === 'cell-search-input') {
     ui.cellSearch = el.value;
@@ -8091,6 +8375,22 @@ async function submitApproveSignup(form, triggerBtn = null) {
   }
 }
 
+function syncEditMemberDraftFromDom() {
+  if (ui.modal?.type !== 'edit-member') return;
+  const nameInput = document.getElementById('edit-member-name');
+  if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+  const stageSelect = document.getElementById('edit-member-stage');
+  if (stageSelect instanceof HTMLSelectElement) ui.modal.estagioMembro = stageSelect.value;
+  const birthInput = document.getElementById('edit-member-birth');
+  if (birthInput instanceof HTMLInputElement) ui.modal.dataNascimento = birthInput.value;
+  const baptismInput = document.getElementById('edit-member-baptism');
+  if (baptismInput instanceof HTMLInputElement) ui.modal.dataBatismo = baptismInput.value;
+  const entrySelect = document.getElementById('edit-member-entry-type');
+  if (entrySelect instanceof HTMLSelectElement) ui.modal.tipoEntrada = entrySelect.value;
+  const notesInput = document.getElementById('edit-member-notes');
+  if (notesInput instanceof HTMLTextAreaElement) ui.modal.observacoesPastorais = notesInput.value;
+}
+
 async function submitEditMember(form, triggerBtn = null) {
   if (!canManageLeadership()) {
     showToast('Apenas Pastores e Desenvolvedores podem editar membros.', 'error');
@@ -8101,8 +8401,13 @@ async function submitEditMember(form, triggerBtn = null) {
   const emailKey = String(data.get('email') || ui.modal?.email || '').trim().toLowerCase();
   const nome = String(data.get('nome') ?? ui.modal?.nome ?? '').trim();
   const roleBase = normalizeRoleId(String(data.get('roleBase') || ui.modal?.roleBase || 'membro'));
+  const estagioMembro = String(data.get('estagio_membro') ?? ui.modal?.estagioMembro ?? '').trim() || null;
   const rawSector = String(data.get('sector') || '').trim();
   const rawCellId = String(data.get('cellId') || '').trim();
+  const dataNascimento = String(data.get('data_nascimento') ?? ui.modal?.dataNascimento ?? '').trim() || null;
+  const dataBatismo = String(data.get('data_batismo') ?? ui.modal?.dataBatismo ?? '').trim() || null;
+  const tipoEntrada = String(data.get('tipo_entrada') ?? ui.modal?.tipoEntrada ?? '').trim() || null;
+  const observacoesPastorais = String(data.get('observacoes_pastorais') ?? ui.modal?.observacoesPastorais ?? '').trim() || null;
   const ativo = ui.modal?.ativo !== false;
 
   if (roleBase === 'supervisor' && !SECTORS.includes(rawSector)) {
@@ -8145,12 +8450,17 @@ async function submitEditMember(form, triggerBtn = null) {
     nome,
     baseRole: roleBase,
     role_base: roleBase,
+    estagio_membro: estagioMembro,
     sector,
     setor_designado: sector,
     cellId,
     celula_designada_id: cellId,
     ativo,
     status_aprovacao: 'aprovado',
+    data_nascimento: dataNascimento,
+    data_batismo: dataBatismo,
+    tipo_entrada: tipoEntrada,
+    observacoes_pastorais: observacoesPastorais,
   };
 
   const btn =
@@ -8198,6 +8508,62 @@ async function submitEditMember(form, triggerBtn = null) {
   }
 }
 
+async function submitCellCheckin(form, triggerBtn = null) {
+  if (!ui.authUser || getRoleLevel(ui.role) < getRoleLevel('lider')) {
+    showToast('Apenas líderes e liderança podem registrar check-in.', 'error');
+    return;
+  }
+  const data = new FormData(form);
+  const celulaId = sanitizeUuidOrNull(data.get('celulaId') || ui.modal?.cellId || '');
+  const rawDate = String(data.get('data_encontro') || todayIso()).trim();
+  const rawPresent = String(data.get('presentes') ?? '').trim();
+  const rawVisitors = String(data.get('visitantes') ?? '0').trim();
+  const rawOffering = String(data.get('oferta') ?? '').trim().replace(',', '.');
+  const pedidoOracao = String(data.get('pedido_oracao') || '').trim();
+
+  if (!celulaId) {
+    showToast('Esta célula não possui UUID válido no Supabase. Sincronize as células primeiro.', 'error');
+    return;
+  }
+  if (!rawDate) {
+    showToast('Informe a data do encontro.', 'error');
+    return;
+  }
+  if (rawPresent === '' || Number.isNaN(Number(rawPresent)) || Number(rawPresent) < 0) {
+    showToast('Informe a quantidade de presentes.', 'error');
+    return;
+  }
+
+  const payload = {
+    celulaId,
+    dataEncontro: rawDate,
+    presentes: Math.max(0, Math.round(Number(rawPresent) || 0)),
+    visitantes: Math.max(0, Math.round(Number(rawVisitors) || 0)),
+    oferta: rawOffering === '' || Number.isNaN(Number(rawOffering)) ? null : Math.max(0, Number(rawOffering)),
+    pedidoOracao: pedidoOracao || null,
+    registradoPor: sanitizeUuidOrNull(ui.authUser?.id),
+  };
+
+  const btn =
+    triggerBtn ||
+    form.querySelector('[data-action="confirm-cell-checkin"]') ||
+    form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+
+  const remoteRes = await insertCelulaCheckin(payload);
+  if (!remoteRes?.ok || !remoteRes.row) {
+    if (btn) btn.disabled = false;
+    showToast(remoteRes?.error || 'Não foi possível salvar o check-in no Supabase.', 'error');
+    return;
+  }
+
+  const nextCheckins = [remoteRes.row, ...(appState.cellCheckins || [])];
+  persist({ ...appState, cellCheckins: nextCheckins });
+  closeModal();
+  showToast('Check-in registrado.', 'success');
+  renderApp();
+}
+
 async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
@@ -8212,6 +8578,12 @@ async function handleSubmit(event) {
   if (formId === 'form-edit-member') {
     event.preventDefault();
     await submitEditMember(form);
+    return;
+  }
+
+  if (formId === 'form-cell-checkin') {
+    event.preventDefault();
+    await submitCellCheckin(form);
     return;
   }
 
@@ -9023,6 +9395,7 @@ async function handleSubmit(event) {
       schedule: String(data.get('schedule') || '').trim(),
       leaderName: String(data.get('leaderName') || '').trim(),
       leaderPhone: String(data.get('leaderPhone') || '').trim(),
+      leaderInTraining: String(data.get('leaderInTraining') || '').trim(),
       fixedMembers: Math.max(1, Number(data.get('fixedMembers') || 1)),
     };
 

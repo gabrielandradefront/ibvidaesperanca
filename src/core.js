@@ -51,6 +51,21 @@ export const MEMBERSHIP_OPTIONS = [
   'Transferência por testemunho',
 ];
 
+export const MEMBER_STAGE_OPTIONS = [
+  'Visitante',
+  'Frequentador',
+  'Em Integração',
+  'Membro',
+  'Inativo',
+];
+
+export const MEMBER_ENTRY_TYPE_OPTIONS = [
+  'Batismo',
+  'Transferência',
+  'Aclamação',
+  'Outro',
+];
+
 export const ALERT_RULES = {
   MULTIPLICATION_THRESHOLD: 14, // membros fixos >= 14
   ATTENDANCE_DROP_RATIO: 0.30,  // queda >= 30% em relação ao encontro anterior
@@ -728,6 +743,7 @@ function createSeedState() {
       },
     ],
     cellGuides: [],
+    cellCheckins: [],
     carouselMedia: [],
     pendingSurvey: PENDING_SURVEY_ITEMS.map((item) => ({ ...item })),
   };
@@ -1138,6 +1154,25 @@ export function normalizeState(raw) {
               : null,
             fileName: String(item.fileName || 'roteiro.pdf'),
             createdAt: String(item.createdAt || item.created_at || ''),
+          }))
+      : [],
+    cellCheckins: Array.isArray(raw.cellCheckins)
+      ? raw.cellCheckins
+          .filter((item) => item && item.celula_id)
+          .map((item) => ({
+            id: item.id ? String(item.id) : '',
+            celula_id: String(item.celula_id),
+            data_encontro: String(item.data_encontro || '').slice(0, 10),
+            presentes: Math.max(0, Number(item.presentes || 0)),
+            visitantes: Math.max(0, Number(item.visitantes || 0)),
+            oferta:
+              item.oferta === '' || item.oferta === null || item.oferta === undefined
+                ? null
+                : Number.isFinite(Number(item.oferta))
+                  ? Number(item.oferta)
+                  : null,
+            pedido_oracao: item.pedido_oracao ? String(item.pedido_oracao).trim() : null,
+            created_at: item.created_at || null,
           }))
       : [],
     carouselMedia: Array.isArray(raw.carouselMedia)

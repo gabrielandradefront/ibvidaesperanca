@@ -448,6 +448,11 @@ function mapPerfilRow(row) {
     ativo,
     status_aprovacao,
     nome: String(row.nome ?? row.full_name ?? '').trim(),
+    estagio_membro: row.estagio_membro || null,
+    data_nascimento: row.data_nascimento ? String(row.data_nascimento).slice(0, 10) : null,
+    data_batismo: row.data_batismo ? String(row.data_batismo).slice(0, 10) : null,
+    tipo_entrada: row.tipo_entrada || null,
+    observacoes_pastorais: row.observacoes_pastorais ?? null,
     createdAt,
     recusado_em: row.recusado_em || null,
     updatedAt: row.updated_at || null,
@@ -808,6 +813,7 @@ function mapCelulaFromRemote(row) {
     schedule: row.horario ?? row.dia_horario ?? row.schedule ?? '',
     leaderName: row.lider_nome ?? row.leader_name ?? '',
     leaderPhone: row.lider_whatsapp ?? row.leader_phone ?? '',
+    leaderInTraining: String(row.lider_em_treinamento ?? row.leader_in_training ?? '').trim(),
     fixedMembers: Number(row.membros_fixos ?? row.fixed_members ?? 0),
     meetings: Array.isArray(row.encontros ?? row.meetings) ? row.encontros ?? row.meetings : [],
   };
@@ -824,6 +830,8 @@ export function mapCellsForRemote(cells) {
       horario: cell.schedule,
       lider_nome: cell.leaderName,
       lider_whatsapp: cell.leaderPhone,
+      lider_em_treinamento:
+        String(cell.leaderInTraining ?? cell.lider_em_treinamento ?? '').trim() || null,
       membros_fixos: Number(cell.fixedMembers || 0),
       encontros: Array.isArray(cell.meetings) ? cell.meetings : [],
     };
@@ -835,6 +843,25 @@ export function mapCellsForRemote(cells) {
     }
     return sanitizeUuidFields(raw, ['id', 'user_id']);
   });
+}
+
+function mapCheckinFromRemote(row) {
+  if (!row) return null;
+  return {
+    id: row.id ? String(row.id) : '',
+    celula_id: String(row.celula_id || ''),
+    data_encontro: row.data_encontro ? String(row.data_encontro).slice(0, 10) : '',
+    presentes: Math.max(0, Number(row.presentes || 0)),
+    visitantes: Math.max(0, Number(row.visitantes || 0)),
+    oferta:
+      row.oferta === '' || row.oferta === null || row.oferta === undefined
+        ? null
+        : Number.isFinite(Number(row.oferta))
+          ? Number(row.oferta)
+          : null,
+    pedido_oracao: row.pedido_oracao ? String(row.pedido_oracao).trim() : null,
+    created_at: row.created_at || null,
+  };
 }
 
 function mapAtividadeFromRemote(row) {
@@ -1105,6 +1132,23 @@ export async function loadRemoteSnapshot(scope = {}) {
     }
     const roteiros = await safeQuery('roteiros_celulas', roteirosQuery, mapRoteiroFromRemote);
     if (roteiros) patch.cellGuides = roteiros;
+
+    try {
+      let checkinsQuery = client
+        .from('celula_checkins')
+        .select('*')
+        .order('data_encontro', { ascending: false })
+        .limit(100);
+      if (baseRole === 'lider' && isUuid(scope?.cellId)) {
+        checkinsQuery = checkinsQuery.eq('celula_id', String(scope.cellId).trim());
+      }
+      const { data: checkinRows, error: checkinErr } = await checkinsQuery;
+      if (!checkinErr && Array.isArray(checkinRows)) {
+        patch.cellCheckins = checkinRows.map(mapCheckinFromRemote).filter(Boolean);
+      }
+    } catch {
+      // tabela opcional celula_checkins ainda pode não existir no projeto
+    }
   }
 
   // eventos (com fallback para atividades caso a tabela legada seja usada)
@@ -1316,6 +1360,23 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
     const trimmedName = String(perfil.nome || '').trim();
     if (trimmedName) payload.nome = trimmedName;
   }
+  if (perfil?.estagio_membro !== undefined) {
+    payload.estagio_membro = String(perfil.estagio_membro || '').trim() || null;
+  }
+  if (perfil?.data_nascimento !== undefined) {
+    const d = String(perfil.data_nascimento || '').trim();
+    payload.data_nascimento = d || null;
+  }
+  if (perfil?.data_batismo !== undefined) {
+    const d = String(perfil.data_batismo || '').trim();
+    payload.data_batismo = d || null;
+  }
+  if (perfil?.tipo_entrada !== undefined) {
+    payload.tipo_entrada = String(perfil.tipo_entrada || '').trim() || null;
+  }
+  if (perfil?.observacoes_pastorais !== undefined) {
+    payload.observacoes_pastorais = String(perfil.observacoes_pastorais ?? '').trim() || null;
+  }
   const shouldSendRecusadoEm =
     status_aprovacao === 'recusado' &&
     perfil?.recusado_em !== undefined &&
@@ -1405,10 +1466,16 @@ export async function upsertCelula(cell) {
     return { ok: false, offline: true, queued: true, error: 'Offline.' };
   }
   try {
-    const query = hasUuidId
-      ? client.from('celulas').upsert(row).select().single()
-      : client.from('celulas').insert(row).select().single();
-    const { data, error } = await query;
+    const runSave = (dataToSend) =>
+      hasUuidId
+        ? client.from('celulas').upsert(dataToSend).select().single()
+        : client.from('celulas').insert(dataToSend).select().single();
+    let { data, error } = await runSave(row);
+    if (error && isMissingColumnError(error.message, 'lider_em_treinamento')) {
+      const fallbackRow = { ...row };
+      delete fallbackRow.lider_em_treinamento;
+      ({ data, error } = await runSave(fallbackRow));
+    }
     if (error) {
       const offline = isNetworkError(error.message);
       if (offline) {
@@ -1442,6 +1509,60 @@ export async function upsertCelula(cell) {
     }
     lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
     return { ok: false, offline, queued: offline, error: msg };
+  }
+}
+
+export async function insertCelulaCheckin(checkin) {
+  const cleanCellId = sanitizeUuidOrNull(checkin?.celula_id);
+  if (!cleanCellId) {
+    return {
+      ok: false,
+      error: 'Esta célula ainda não possui UUID válido no Supabase. Sincronize as células primeiro.',
+    };
+  }
+  const rawOferta = checkin?.oferta;
+  const oferta =
+    rawOferta === '' || rawOferta === null || rawOferta === undefined
+      ? null
+      : Number.isFinite(Number(rawOferta))
+        ? Number(rawOferta)
+        : null;
+  const payload = {
+    celula_id: cleanCellId,
+    data_encontro: String(checkin?.data_encontro || '').trim() || new Date().toISOString().slice(0, 10),
+    presentes: Math.max(0, Number(checkin?.presentes || 0)),
+    visitantes: Math.max(0, Number(checkin?.visitantes || 0)),
+    oferta,
+    pedido_oracao: String(checkin?.pedido_oracao || '').trim() || null,
+  };
+  const client = await getSupabaseClient();
+  if (!client) {
+    return { ok: false, offline: true, error: 'Sem conexão com o Supabase. Tente novamente.' };
+  }
+  try {
+    const { data, error } = await client.from('celula_checkins').insert(payload).select();
+    if (error) {
+      const offline = isNetworkError(error.message);
+      lastSyncInfo = { ...lastSyncInfo, offline, lastError: error.message };
+      return { ok: false, offline, error: error.message };
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      const msg = 'Nenhum check-in foi salvo no Supabase (verifique permissões RLS).';
+      lastSyncInfo = { ...lastSyncInfo, offline: false, lastError: msg };
+      return { ok: false, offline: false, error: msg };
+    }
+    lastSyncInfo = {
+      ...lastSyncInfo,
+      offline: false,
+      lastError: null,
+      lastSyncedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    return { ok: true, offline: false, row: mapCheckinFromRemote(data[0]) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro ao registrar check-in.';
+    const offline = isNetworkError(msg);
+    lastSyncInfo = { ...lastSyncInfo, offline, lastError: msg };
+    return { ok: false, offline, error: msg };
   }
 }
 
