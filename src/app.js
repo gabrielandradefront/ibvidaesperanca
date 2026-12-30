@@ -2593,7 +2593,7 @@ function isSafeExternalUrl(raw) {
 
 function getTxCostCenter(tx) {
   const raw = String(tx?.centroCusto || tx?.centro_custo || '').trim();
-  return COST_CENTER_OPTIONS.includes(raw) ? raw : DEFAULT_COST_CENTER;
+  return raw || DEFAULT_COST_CENTER;
 }
 
 function canViewFinanceClosing() {
@@ -2612,12 +2612,13 @@ function renderFinanceView(canEdit = false) {
       ? allTxs
       : allTxs.filter((t) => String(t.date || '').slice(0, 7) === activePeriod);
 
+  const costCenterBalances = computeCostCenterBalances(periodTxs);
+  const availableCostCenters = new Set(costCenterBalances.map((item) => item.costCenter));
   const activeCostCenter =
     ui.financeCostCenterFilter !== 'todos' &&
-    COST_CENTER_OPTIONS.includes(ui.financeCostCenterFilter)
+    availableCostCenters.has(ui.financeCostCenterFilter)
       ? ui.financeCostCenterFilter
       : 'todos';
-  const costCenterBalances = computeCostCenterBalances(periodTxs);
   const totals = computeFinanceTotals(ui.financeSubTab === 'simulador' ? allTxs : periodTxs);
 
   const sources = appState.financeSources || DEFAULT_INCOME_SOURCES;
@@ -5325,9 +5326,14 @@ function renderModal() {
       ? appState.financeSources || DEFAULT_INCOME_SOURCES
       : appState.expenseCategories || DEFAULT_EXPENSE_CATEGORIES;
     const chipSelectedClass = isIncome ? 'is-selected-in' : 'is-selected-out';
-    const chosenCostCenter = COST_CENTER_OPTIONS.includes(m.centroCusto)
-      ? m.centroCusto
-      : DEFAULT_COST_CENTER;
+    const rawModalCenter = String(m.centroCusto || '').trim();
+    const isLegacyCenter =
+      isEditing && Boolean(rawModalCenter) && !COST_CENTER_OPTIONS.includes(rawModalCenter);
+    const chosenCostCenter = COST_CENTER_OPTIONS.includes(rawModalCenter)
+      ? rawModalCenter
+      : isLegacyCenter
+        ? rawModalCenter
+        : DEFAULT_COST_CENTER;
     const submitLabel = m.saving
       ? 'Salvando...'
       : isEditing
@@ -5417,6 +5423,11 @@ function renderModal() {
             <div class="field">
               <label class="label" for="guided-cost-center">Centro de Custo (verba carimbada)</label>
               <select class="select" id="guided-cost-center" name="centroCusto">
+                ${
+                  isLegacyCenter
+                    ? `<option value="${escapeHtml(rawModalCenter)}" selected>${escapeHtml(rawModalCenter)} (histórico)</option>`
+                    : ''
+                }
                 ${COST_CENTER_OPTIONS.map(
                   (cc) =>
                     `<option value="${escapeHtml(cc)}" ${chosenCostCenter === cc ? 'selected' : ''}>${escapeHtml(cc)}</option>`
@@ -8452,8 +8463,8 @@ async function handleClick(event) {
   }
 
   if (action === 'filter-finance-cost-center') {
-    const val = String(target.dataset.value || 'todos');
-    ui.financeCostCenterFilter = COST_CENTER_OPTIONS.includes(val) ? val : 'todos';
+    const val = String(target.dataset.value || 'todos').trim();
+    ui.financeCostCenterFilter = val || 'todos';
     renderApp();
     return;
   }
@@ -8880,14 +8891,15 @@ async function handleChange(event) {
   }
 
   if (el.id === 'finance-cost-center-filter') {
-    const val = String(el.value || 'todos');
+    const val = String(el.value || 'todos').trim();
     ui.financeCostCenterFilter = COST_CENTER_OPTIONS.includes(val) ? val : 'todos';
     renderApp();
     return;
   }
 
   if (el.id === 'guided-cost-center' && ui.modal?.type === 'finance-entry') {
-    ui.modal.centroCusto = COST_CENTER_OPTIONS.includes(el.value) ? el.value : DEFAULT_COST_CENTER;
+    const val = String(el.value || '').trim();
+    ui.modal.centroCusto = val || DEFAULT_COST_CENTER;
     return;
   }
 
@@ -10070,9 +10082,12 @@ async function handleSubmit(event) {
       ? (appState.financeTransactions || []).find((t) => t.id === m.editingId)
       : null;
     const txId = isEditing ? m.editingId : generateId('fin');
-    const centroCusto = COST_CENTER_OPTIONS.includes(m.centroCusto)
-      ? m.centroCusto
-      : DEFAULT_COST_CENTER;
+    const rawCenter = String(m.centroCusto || '').trim();
+    const centroCusto = COST_CENTER_OPTIONS.includes(rawCenter)
+      ? rawCenter
+      : isEditing && rawCenter
+        ? rawCenter
+        : DEFAULT_COST_CENTER;
     const comprovanteUrl = String(m.comprovanteUrl || '').trim();
     if (comprovanteUrl && !isSafeExternalUrl(comprovanteUrl)) {
       showToast('Informe um link de comprovante válido iniciando com https:// ou http://', 'error');

@@ -40,8 +40,9 @@ export const COST_CENTER_OPTIONS = [
   'Ação Social',
   'Obras e Estrutura',
   'Cantina',
-  'Jovens / Ministérios',
   'Ministério Kids',
+  'Eventos e Retiros',
+  'Equipamentos e Mídia',
 ];
 
 export const DEFAULT_COST_CENTER = COST_CENTER_OPTIONS[0];
@@ -972,7 +973,7 @@ export function computeCostCenterBalances(transactions) {
   }
   for (const tx of transactions || []) {
     const rawCenter = String(tx?.centroCusto || tx?.centro_custo || '').trim();
-    const costCenter = COST_CENTER_OPTIONS.includes(rawCenter) ? rawCenter : DEFAULT_COST_CENTER;
+    const costCenter = rawCenter || DEFAULT_COST_CENTER;
     if (!buckets.has(costCenter)) {
       buckets.set(costCenter, { costCenter, income: 0, expense: 0, balance: 0, count: 0 });
     }
@@ -1315,9 +1316,7 @@ export function normalizeState(raw) {
     financeTransactions: Array.isArray(raw.financeTransactions)
       ? raw.financeTransactions.map((tx) => {
           const rawCenter = String(tx.centroCusto || tx.centro_custo || '').trim();
-          const centroCusto = COST_CENTER_OPTIONS.includes(rawCenter)
-            ? rawCenter
-            : DEFAULT_COST_CENTER;
+          const centroCusto = rawCenter || DEFAULT_COST_CENTER;
           const comprovanteUrl = String(tx.comprovanteUrl || tx.comprovante_url || '').trim();
           return {
             costType: tx.type === 'saida' ? (tx.costType || 'flexivel') : null,
