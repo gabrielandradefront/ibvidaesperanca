@@ -1310,8 +1310,12 @@ export async function updatePerfilAcesso(perfil, activeBaseRole) {
     ativo: status_aprovacao === 'aprovado' ? ativo : false,
     role_base,
     setor_designado: role_base === 'supervisor' || role_base === 'lider' ? rawSector || null : null,
-    celula_designada_id: role_base === 'lider' ? rawCellId || null : null,
+    celula_designada_id: role_base === 'lider' ? sanitizeUuidOrNull(rawCellId) : null,
   };
+  if (perfil?.nome !== undefined) {
+    const trimmedName = String(perfil.nome || '').trim();
+    if (trimmedName) payload.nome = trimmedName;
+  }
   const shouldSendRecusadoEm =
     status_aprovacao === 'recusado' &&
     perfil?.recusado_em !== undefined &&

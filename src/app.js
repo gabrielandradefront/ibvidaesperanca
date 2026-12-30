@@ -1473,7 +1473,7 @@ function getUnifiedMembershipRecords() {
     const emailKey = String(perm?.email || '').trim().toLowerCase();
     if (!emailKey) continue;
     const approvalStatus = getProfileApprovalStatus(perm);
-    if (approvalStatus === 'pendente' || approvalStatus === 'recusado' || perm.ativo === false) {
+    if (approvalStatus === 'pendente' || approvalStatus === 'recusado') {
       continue;
     }
     const roleId = normalizeRoleId(perm?.baseRole ?? perm?.role_base);
@@ -1487,6 +1487,8 @@ function getUnifiedMembershipRecords() {
       roleId,
       roleLabel: roleId === 'membro' ? 'Membro' : roleObj?.shortLabel || roleObj?.label || roleId,
       sector: sectorVal || linkedCell?.sector || '',
+      cellId: cellIdVal || '',
+      isActive: perm.ativo !== false,
       linkedCell,
     });
   }
@@ -1502,6 +1504,10 @@ function getUnifiedMembershipRecords() {
         roleId: staffInfo.roleId,
         roleLabel: staffInfo.roleLabel,
         sector: req.sector || staffInfo.sector || '',
+        cellId: staffInfo.cellId || '',
+        profileId: staffInfo.perm?.id ? String(staffInfo.perm.id) : '',
+        profileEmail: String(staffInfo.perm?.email || '').trim().toLowerCase(),
+        isActive: staffInfo.isActive,
       };
     }
     return req;
@@ -1510,13 +1516,16 @@ function getUnifiedMembershipRecords() {
   const derivedMembers = [];
   for (const [emailKey, info] of roleByEmail.entries()) {
     if (seenEmails.has(emailKey)) continue;
-    const { perm, roleId, roleLabel, sector, linkedCell } = info;
+    const { perm, roleId, roleLabel, sector, cellId, isActive, linkedCell } = info;
     const fullName =
       String(perm.nome || '').trim() ||
       (roleId === 'lider' && linkedCell?.leaderName ? linkedCell.leaderName : '') ||
       formatNameFromEmail(emailKey);
     derivedMembers.push({
       id: `perm_member_${perm.id || emailKey}`,
+      profileId: perm.id ? String(perm.id) : '',
+      profileEmail: String(perm.email || '').trim().toLowerCase(),
+      isActive,
       fullName,
       phone: linkedCell?.leaderPhone || '',
       email: perm.email,
@@ -1528,6 +1537,7 @@ function getUnifiedMembershipRecords() {
           ? `Setor ${sector}`
           : '',
       sector,
+      cellId,
       notes: '',
       status: 'aprovada',
       createdAt: perm.createdAt || '2026-01-01',
@@ -1907,7 +1917,7 @@ function renderMembershipQueue(canDecide = true) {
                       <span>${req.isFromProfile ? 'Vinculado ao perfil' : `Enviada em ${escapeHtml(formatDateBR(req.createdAt))}`}</span>
                     </div>
                   </div>
-                  <span class="status-text status-aprovada">Aprovada</span>
+                  <span class="status-text ${req.isActive === false ? 'status-recusada' : 'status-aprovada'}">${req.isActive === false ? 'Inativo' : 'Ativo'}</span>
                 </div>
 
                 <div class="stack-sm" style="gap:3px; font-size:13px; color:var(--text-secondary);">
@@ -1919,13 +1929,31 @@ function renderMembershipQueue(canDecide = true) {
                 </div>
 
                 ${
-                  canDecide && isLeadership && !req.isFromProfile
+                  isLeadership && (req.profileId || (canDecide && !req.isFromProfile))
                     ? `
-                  <div class="row-wrap" style="padding-top:4px;">
-                    <button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
-                      ${icon('x', 14)}
-                      <span>Recusar</span>
-                    </button>
+                  <div class="row-wrap" style="padding-top:4px; gap:8px;">
+                    ${
+                      req.profileId
+                        ? `<button
+                            type="button"
+                            class="btn btn-outline btn-sm"
+                            data-action="open-edit-member"
+                            data-profile-id="${escapeHtml(req.profileId)}"
+                            data-email="${escapeHtml(req.profileEmail || req.email || '')}"
+                          >
+                            ${icon('edit', 14)}
+                            <span>Editar</span>
+                          </button>`
+                        : ''
+                    }
+                    ${
+                      canDecide && !req.isFromProfile
+                        ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-decision" data-id="${escapeHtml(req.id)}" data-decision="recusada">
+                            ${icon('x', 14)}
+                            <span>Recusar</span>
+                          </button>`
+                        : ''
+                    }
                   </div>
                 `
                     : ''
@@ -5541,6 +5569,115 @@ function renderModal() {
     return;
   }
 
+  if (ui.modal.type === 'edit-member') {
+    if (!canManageLeadership()) {
+      closeModal();
+      return;
+    }
+    const emailKey = String(ui.modal.email || '').trim().toLowerCase();
+    const targetProfile = (appState.emailPermissions || []).find(
+      (p) =>
+        (ui.modal.profileId && String(p.id) === String(ui.modal.profileId)) ||
+        (emailKey && String(p.email || '').trim().toLowerCase() === emailKey)
+    );
+    if (!targetProfile) {
+      closeModal();
+      return;
+    }
+    const memberName = ui.modal.nome !== undefined ? ui.modal.nome : String(targetProfile.nome || '').trim();
+    const chosenRole = normalizeRoleId(ui.modal.roleBase || targetProfile.role_base || targetProfile.baseRole || 'membro');
+    const chosenSector = SECTORS.includes(ui.modal.sector) ? ui.modal.sector : '';
+    const chosenCellId = ui.modal.cellId ? String(ui.modal.cellId) : '';
+    const isActive = ui.modal.ativo !== false;
+    const needsSector = chosenRole === 'supervisor' || chosenRole === 'lider';
+    const needsCell = chosenRole === 'lider';
+    const roleOptions = [
+      { id: 'membro', label: 'Membro' },
+      { id: 'lider', label: 'Líder de célula' },
+      { id: 'supervisor', label: 'Supervisor de setor' },
+      { id: 'financeiro', label: 'Financeiro' },
+      { id: 'pastor', label: 'Pastor' },
+      { id: 'desenvolvedor', label: 'Desenvolvedor' },
+    ];
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title-edit-member">
+          <div class="modal-head">
+            <h2 class="modal-title" id="modal-title-edit-member">Editar membro</h2>
+            <button type="button" class="icon-btn" data-action="close-modal" aria-label="Fechar">${icon('x', 18)}</button>
+          </div>
+          <form id="form-edit-member" class="stack-md" novalidate>
+            <input type="hidden" name="profileId" value="${escapeHtml(String(targetProfile.id || ''))}" />
+            <input type="hidden" name="email" value="${escapeHtml(targetProfile.email)}" />
+
+            <div class="field">
+              <label class="label" for="edit-member-name">Nome</label>
+              <input class="input" id="edit-member-name" name="nome" type="text" value="${escapeHtml(memberName)}" placeholder="Nome completo" />
+              <span class="field-hint">${escapeHtml(targetProfile.email)}</span>
+            </div>
+
+            <div class="field">
+              <label class="label" for="edit-member-role">Cargo</label>
+              <select class="select" id="edit-member-role" name="roleBase" required>
+                ${roleOptions
+                  .map(
+                    (opt) =>
+                      `<option value="${escapeHtml(opt.id)}" ${chosenRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+
+            <div class="field" id="edit-member-sector-wrap" style="${needsSector ? '' : 'display:none;'}">
+              <label class="label" for="edit-member-sector">Setor designado</label>
+              <select class="select" id="edit-member-sector" name="sector" ${needsSector ? 'required' : 'disabled'}>
+                <option value="">Selecione o setor</option>
+                ${SECTORS.map(
+                  (s) =>
+                    `<option value="${escapeHtml(s)}" ${chosenSector === s ? 'selected' : ''}>Setor ${escapeHtml(s)}</option>`
+                ).join('')}
+              </select>
+            </div>
+
+            <div class="field" id="edit-member-cell-wrap" style="${needsCell ? '' : 'display:none;'}">
+              <label class="label" for="edit-member-cell">Célula designada</label>
+              <select class="select" id="edit-member-cell" name="cellId" ${needsCell ? 'required' : ''} ${!(needsCell && chosenSector) ? 'disabled' : ''}>
+                ${buildCellOptionsForSector(chosenSector, chosenCellId)}
+              </select>
+              <span class="field-hint">Selecione primeiro o setor para listar somente as células correspondentes.</span>
+            </div>
+
+            <div class="row-between" style="padding:10px 12px; border:1px solid var(--border-hairline); border-radius:var(--radius-control); background:var(--bg-subtle); align-items:center;">
+              <div class="stack-sm" style="gap:2px;">
+                <span class="label" style="margin:0;">Status de acesso</span>
+                <span style="font-size:12px; color:var(--text-muted);">${isActive ? 'Ativo' : 'Inativo'}</span>
+              </div>
+              <button
+                type="button"
+                class="switch-btn ${isActive ? 'is-on' : ''}"
+                data-action="toggle-edit-member-active"
+                role="switch"
+                aria-checked="${isActive ? 'true' : 'false'}"
+                aria-label="Alternar status ativo do membro"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="row-wrap" style="justify-content:flex-end; gap:8px; padding-top:4px;">
+              <button type="button" class="btn btn-outline" data-action="close-modal">Cancelar</button>
+              <button type="button" class="btn btn-primary" data-action="confirm-edit-member">
+                ${icon('check', 15)}
+                <span>Salvar alterações</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (ui.modal.type === 'carousel-media') {
     if (!isDeveloper()) {
       closeModal();
@@ -6341,6 +6478,55 @@ async function handleClick(event) {
     const form = document.getElementById('form-approve-signup');
     if (form instanceof HTMLFormElement) {
       await submitApproveSignup(form, target);
+    }
+    return;
+  }
+
+  if (action === 'open-edit-member') {
+    if (!canManageLeadership()) {
+      showToast('Apenas Pastores e Desenvolvedores podem editar membros.', 'error');
+      return;
+    }
+    const profileId = String(target.dataset.profileId || '').trim();
+    const emailKey = String(target.dataset.email || '').trim().toLowerCase();
+    const targetProfile = (appState.emailPermissions || []).find(
+      (p) =>
+        (profileId && String(p.id) === profileId) ||
+        (emailKey && String(p.email || '').trim().toLowerCase() === emailKey)
+    );
+    if (!targetProfile) {
+      showToast('Perfil do membro não encontrado. Sincronize a lista e tente novamente.', 'error');
+      return;
+    }
+    const roleBase = normalizeRoleId(targetProfile.role_base ?? targetProfile.baseRole ?? 'membro');
+    const rawSector = targetProfile.setor_designado ?? targetProfile.sector ?? '';
+    const rawCellId = targetProfile.celula_designada_id ?? targetProfile.cellId ?? '';
+    ui.modal = {
+      type: 'edit-member',
+      profileId: String(targetProfile.id || ''),
+      email: String(targetProfile.email || '').trim().toLowerCase(),
+      nome: String(targetProfile.nome || '').trim(),
+      roleBase,
+      sector: SECTORS.includes(rawSector) ? rawSector : '',
+      cellId: rawCellId ? String(rawCellId) : '',
+      ativo: targetProfile.ativo !== false,
+    };
+    renderModal();
+    return;
+  }
+
+  if (action === 'toggle-edit-member-active' && ui.modal?.type === 'edit-member') {
+    const nameInput = document.getElementById('edit-member-name');
+    if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+    ui.modal.ativo = ui.modal.ativo === false;
+    renderModal();
+    return;
+  }
+
+  if (action === 'confirm-edit-member') {
+    const form = document.getElementById('form-edit-member');
+    if (form instanceof HTMLFormElement) {
+      await submitEditMember(form, target);
     }
     return;
   }
@@ -7350,6 +7536,36 @@ async function handleChange(event) {
     return;
   }
 
+  if (el.id === 'edit-member-role' && ui.modal?.type === 'edit-member') {
+    const nameInput = document.getElementById('edit-member-name');
+    if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+    const chosenRole = normalizeRoleId(el.value || 'membro');
+    ui.modal.roleBase = chosenRole;
+    if (chosenRole !== 'supervisor' && chosenRole !== 'lider') {
+      ui.modal.sector = '';
+      ui.modal.cellId = '';
+    } else if (chosenRole === 'supervisor') {
+      ui.modal.cellId = '';
+    }
+    renderModal();
+    return;
+  }
+
+  if (el.id === 'edit-member-sector' && ui.modal?.type === 'edit-member') {
+    const nameInput = document.getElementById('edit-member-name');
+    if (nameInput instanceof HTMLInputElement) ui.modal.nome = nameInput.value;
+    const chosenSector = String(el.value || '').trim();
+    ui.modal.sector = SECTORS.includes(chosenSector) ? chosenSector : '';
+    ui.modal.cellId = '';
+    renderModal();
+    return;
+  }
+
+  if (el.id === 'edit-member-cell' && ui.modal?.type === 'edit-member') {
+    ui.modal.cellId = String(el.value || '').trim();
+    return;
+  }
+
   if (el.id === 'scenario-select') {
     ui.selectedScenarioId = el.value;
     renderApp();
@@ -7700,6 +7916,10 @@ async function handleChange(event) {
 
 function handleInput(event) {
   const el = event.target;
+  if (el.id === 'edit-member-name' && ui.modal?.type === 'edit-member') {
+    ui.modal.nome = el.value;
+    return;
+  }
   if (el.id === 'cell-search-input') {
     ui.cellSearch = el.value;
     const start = el.selectionStart;
@@ -7871,6 +8091,113 @@ async function submitApproveSignup(form, triggerBtn = null) {
   }
 }
 
+async function submitEditMember(form, triggerBtn = null) {
+  if (!canManageLeadership()) {
+    showToast('Apenas Pastores e Desenvolvedores podem editar membros.', 'error');
+    return;
+  }
+  const data = new FormData(form);
+  const profileId = String(data.get('profileId') || ui.modal?.profileId || '').trim();
+  const emailKey = String(data.get('email') || ui.modal?.email || '').trim().toLowerCase();
+  const nome = String(data.get('nome') ?? ui.modal?.nome ?? '').trim();
+  const roleBase = normalizeRoleId(String(data.get('roleBase') || ui.modal?.roleBase || 'membro'));
+  const rawSector = String(data.get('sector') || '').trim();
+  const rawCellId = String(data.get('cellId') || '').trim();
+  const ativo = ui.modal?.ativo !== false;
+
+  if (roleBase === 'supervisor' && !SECTORS.includes(rawSector)) {
+    showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Supervisor.', 'error');
+    return;
+  }
+  if (roleBase === 'lider') {
+    if (!SECTORS.includes(rawSector)) {
+      showToast('Selecione o setor (Azul, Verde ou Vermelho) para o Líder.', 'error');
+      return;
+    }
+    const validCell = appState.cells.find((c) => c.id === rawCellId && c.sector === rawSector);
+    if (!validCell) {
+      showToast('Selecione uma célula pertencente ao setor escolhido.', 'error');
+      return;
+    }
+    if (ui.authUser && !isUuid(rawCellId)) {
+      showToast('Esta célula ainda não possui UUID válido no Supabase. Sincronize as células primeiro.', 'error');
+      return;
+    }
+  }
+
+  const sector = roleBase === 'supervisor' || roleBase === 'lider' ? rawSector : null;
+  const cellId = roleBase === 'lider' ? sanitizeUuidOrNull(rawCellId) : null;
+  const list = appState.emailPermissions || [];
+  const matchIdx = list.findIndex(
+    (p) =>
+      (profileId && String(p.id) === profileId) ||
+      (emailKey && String(p.email || '').trim().toLowerCase() === emailKey)
+  );
+  if (matchIdx < 0) {
+    showToast('Perfil do membro não encontrado.', 'error');
+    return;
+  }
+
+  const existing = list[matchIdx];
+  const updatedProfile = {
+    ...existing,
+    email: String(existing.email || emailKey).trim().toLowerCase(),
+    nome,
+    baseRole: roleBase,
+    role_base: roleBase,
+    sector,
+    setor_designado: sector,
+    cellId,
+    celula_designada_id: cellId,
+    ativo,
+    status_aprovacao: 'aprovado',
+  };
+
+  const btn =
+    triggerBtn ||
+    form.querySelector('[data-action="confirm-edit-member"]') ||
+    form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+
+  let savedProfile = updatedProfile;
+  if (ui.authUser) {
+    const remoteRes = await updatePerfilAcesso(updatedProfile, getActiveScope().baseRole);
+    if (!remoteRes?.ok || !remoteRes.row) {
+      if (btn) btn.disabled = false;
+      showToast(
+        remoteRes?.error ||
+          'Nenhuma linha foi atualizada no Supabase (verifique o ID ou permissão RLS)',
+        'error'
+      );
+      return;
+    }
+    savedProfile = {
+      ...updatedProfile,
+      ...remoteRes.row,
+      nome: remoteRes.row.nome || nome,
+      ativo,
+      status_aprovacao: 'aprovado',
+    };
+  }
+
+  const nextPermissions = list.map((p, idx) => (idx === matchIdx ? savedProfile : p));
+  const savedEmail = String(savedProfile.email || '').trim().toLowerCase();
+  const nextRequests = nome
+    ? (appState.membershipRequests || []).map((r) =>
+        String(r?.email || '').trim().toLowerCase() === savedEmail
+          ? { ...r, fullName: nome }
+          : r
+      )
+    : appState.membershipRequests;
+  persist({ ...appState, emailPermissions: nextPermissions, membershipRequests: nextRequests });
+  closeModal();
+  showToast('Dados do membro atualizados.', 'success');
+  renderApp();
+  if (ui.authUser) {
+    await syncFromSupabase(true);
+  }
+}
+
 async function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
@@ -7879,6 +8206,12 @@ async function handleSubmit(event) {
   if (formId === 'form-approve-signup') {
     event.preventDefault();
     await submitApproveSignup(form);
+    return;
+  }
+
+  if (formId === 'form-edit-member') {
+    event.preventDefault();
+    await submitEditMember(form);
     return;
   }
 
